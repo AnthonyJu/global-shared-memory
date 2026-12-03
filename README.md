@@ -151,7 +151,7 @@ tail -f memory/.extract/extract.log                    # 看每轮的结果
 |---|---|---|
 | Claude Code | `hooks.Stop` | `claude -p` |
 | Codex | `hooks.Stop`（**不是** `session_end`） | `codex exec --sandbox read-only -` |
-| ZCode | `events.Stop` | `node zcode.cjs -p ... --cwd ...` |
+| ZCode | `events.Stop` | `node zcode.cjs -p ... --cwd ...`（会话写独立库，不进桌面任务列表） |
 | DSH | 插件监听 `agent/turn-stopping` | 宿主 `ctx.llm.stream()`，两段式调 `extract --prepare` / `--commit` |
 
 节流：同一会话距上次提取不足 300 秒、或新增对话不足 4 条，直接跳过。这两个值可用 `--min-interval` / `--min-messages` 调。
@@ -171,6 +171,17 @@ tail -f memory/.extract/extract.log                    # 看每轮的结果
 - ZCode 的 offset 会回到 0 重排（压缩后），不能因为归零就清空已读到的内容
 - ZCode 单个 rollout 能到 30MB，只从文件尾部倒读 200 行（约 300ms），不整份解析
 - 各端都把注入的上下文写成 user 消息（AGENTS.md、记忆索引、技能表、工具回执），一律按 `INJECTED_MARKERS` 滤掉，否则模型会把「规则」误记成「用户偏好」
+
+**ZCode 的提取会话要隔离**。桌面端把 CLI 的会话库（`~/.zcode/cli/db/db.sqlite`）当任务列表的数据源，每轮一个提取会话会在左侧当前项目下堆一串「你是记忆提取器…」。`extract` 给 ZCode 子进程设两个环境变量：
+
+```
+ZCODE_SESSION_DB   → storage.sessionDbPath   会话库
+ZCODE_STORAGE_DIR  → storage.dir             rollout 与日志
+```
+
+都指到 `memory/.extract/zcode/`，跑完整个目录删掉。实测主库会话数、桌面任务索引条目数都不再增加。`ZCODE_DATA_BASE_DIR` 不行——那管的是凭据和 provider 配置，指向别处会丢登录态。
+
+历史遗留的提取会话（隔离之前生成的）不会自己消失，用桌面端左侧列表多选归档即可；`~/.zcode/cli/db/db.sqlite` 里的 `task_type = 'interactive'` 且标题是「你是记忆提取器…」的都能认出来。
 
 ## 各 agent 怎么配
 

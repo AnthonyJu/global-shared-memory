@@ -27,6 +27,16 @@ MEM = SCRIPT.parent / "mem"
 STATE_DIR = memory_root() / ".extract"
 LOG = STATE_DIR / "extract.log"
 
+
+def zcode_store() -> Path:
+    """ZCode 提取会话的独立数据目录。
+
+    桌面端把 CLI 的会话库当任务列表的数据源，提取会话写进主库就会在左侧项目下
+    堆出一串「你是记忆提取器…」。指到这里后主库、任务索引、rollout 都不再新增；
+    目录只放提取会话，跑完即可整体清空。
+    """
+    return STATE_DIR / "zcode"
+
 # 各端 headless 命令从配置读（见 sm_config.py），代码里不写死任何绝对路径
 NODE = shutil.which("node") or "node"
 
@@ -266,8 +276,15 @@ def call_model(agent: str, prompt: str, cwd: Path) -> str:
                    "--dangerously-bypass-hook-trust", "-"]
     elif agent == "zcode":
         # zcode 的 -p 从参数取 prompt，stdin 不生效，改走参数
-        command = [NODE, exe, "-p", prompt, "--cwd", str(cwd), "--mode", "yolo"]
+        command = [NODE, exe, "-p", prompt, "--cwd", str(cwd), "--mode", "yolo",
+                   "--disallowed-tools", "Bash", "Edit", "Write"]
         prompt = ""
+        # 提取会话不许进主会话库和主 rollout 目录：桌面端拿 CLI 库当任务列表的数据源，
+        # 每轮一个提取会话会在左侧项目下堆一串「你是记忆提取器…」。这两条是 CLI 的
+        # 配置覆盖（ZCODE_SESSION_DB → storage.sessionDbPath，ZCODE_STORAGE_DIR → storage.dir），
+        # 指到独立目录后主库、任务索引、rollout 都不再新增，会话本身照常跑完。
+        env["ZCODE_SESSION_DB"] = str(zcode_store() / "sessions.sqlite")
+        env["ZCODE_STORAGE_DIR"] = str(zcode_store())
     else:
         return ""
     if not exe:
@@ -282,6 +299,9 @@ def call_model(agent: str, prompt: str, cwd: Path) -> str:
         env=env,
         timeout=180,
     )
+    if agent == "zcode":
+        # 提取会话的库和 rollout 只服务这一次分析，跑完就删，别让 .extract 无限膨胀
+        shutil.rmtree(zcode_store(), ignore_errors=True)
     return result.stdout
 
 
