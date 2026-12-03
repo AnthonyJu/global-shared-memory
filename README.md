@@ -181,7 +181,14 @@ ZCODE_STORAGE_DIR  → storage.dir             rollout 与日志
 
 都指到 `memory/.extract/zcode/`，跑完整个目录删掉。实测主库会话数、桌面任务索引条目数都不再增加。`ZCODE_DATA_BASE_DIR` 不行——那管的是凭据和 provider 配置，指向别处会丢登录态。
 
-历史遗留的提取会话（隔离之前生成的）不会自己消失，用桌面端左侧列表多选归档即可；`~/.zcode/cli/db/db.sqlite` 里的 `task_type = 'interactive'` 且标题是「你是记忆提取器…」的都能认出来。
+历史遗留的提取会话（隔离之前生成的）不会自己消失。桌面端左侧列表读的是 `~/.zcode/v2/tasks-index.sqlite`，一条 UPDATE 就能全部归档（先在桌面端退出，改完重启生效）：
+
+```bash
+sqlite3 ~/.zcode/v2/tasks-index.sqlite \
+  "UPDATE tasks SET archived=1 WHERE title LIKE '%你是记忆提取器%' AND archived=0;"
+```
+
+标题是 prompt 的第一行，所以匹配串就是 `你是记忆提取器`。CLI 库 `~/.zcode/cli/db/db.sqlite` 里对应的 session 行可以不删——它们只喂 CLI 的 `/resume`，不显示在桌面列表。
 
 ## 各 agent 怎么配
 
