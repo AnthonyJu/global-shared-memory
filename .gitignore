@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+
+# 本机真实配置、个人说明与内部 review 记录不进仓库
+config.json
+config.local.json
+PRIVATE.md
+REVIEW.md
+
+# 万一有人把数据根指到仓库内，也不要把记忆内容提交上去
+memory/

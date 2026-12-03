@@ -1,0 +1,7 @@
+# 挂载声明：DSH 启动时按 bundle 层栈叠加各插件的 patch。
+#
+# id 必须与包名一致（dsh-pet 的注释里写明：DSH STORE 上架预检按它比对 entryIds，
+# 裸名会与其它插件的行标识冲突）。name 写包名，DSH 解析到 package.json 的 main。
+- insert:
+    - id: dsh-plugin-shared-memory
+      name: dsh-plugin-shared-memory

@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""会话结束后自动提取记忆：读对话 → 调当前端的模型分析 → 写进共享记忆。
+
+被四端的 Stop / session_end hook 调用。每轮都可能触发，靠节流控制开销：
+同一会话距上次提取不足 --min-interval 秒、或新增对话不足 --min-messages 条，直接退出。
+
+任何异常都吞掉并以 0 退出——记忆提取失败绝不能让会话本身报错。
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve()
+sys.path.insert(0, str(SCRIPT.parent))
+from sm_config import agent_command, memory_root  # noqa: E402  路径注入后才能 import 同目录模块
+
+MEM = SCRIPT.parent / "mem"
+STATE_DIR = memory_root() / ".extract"
+LOG = STATE_DIR / "extract.log"
+
+# 各端 headless 命令从配置读（见 sm_config.py），代码里不写死任何绝对路径
+NODE = shutil.which("node") or "node"
+
+# 对话里保留多少条消息给模型看；太长会烧 token，太短看不清上下文
+MAX_MESSAGES = 60
+# 单条消息截断，防止一条巨长的工具输出撑爆 prompt
+MAX_CHARS_PER_MESSAGE = 2000
+# 至少多少条新对话才值得提取；太少时模型只能看到寒暄，容易编
+MIN_MESSAGES = 4
+
+EXTRACT_PROMPT = """你是记忆提取器。阅读下面这段刚结束的对话，找出**值得长期记住**的事实，输出 JSON。
+
+只记这四类（type）：
+- user：用户是谁——角色、专长、稳定偏好
+- feedback：用户对你工作方式的纠正或认可（要写清为什么、下次怎么用）
+- project：项目的既定决策、约束、踩过的坑、验证过的命令，代码和 git 里看不出来的
+- reference：外部资源指针（URL、面板、工单）
+
+不记：
+- 代码里能直接看出来的（函数名、目录结构）
+- 一次性的操作步骤、本次任务的进度状态
+- 猜测和未验证的结论
+
+每条格式：
+{{"slug": "kebab-case-英文", "type": "user|feedback|project|reference", "desc": "一句话描述，中文，200 字内", "text": "正文，中文，说清事实；feedback/project 要带 Why 和 How to apply"}}
+
+slug 只能小写字母、数字、连字符，不超过 60 字符，同一项目内唯一。
+范围 scope：只对当前项目成立写 "project"，换项目也成立写 "global"。
+
+没有值得记的就输出 []。只输出 JSON 数组，不要解释、不要代码块围栏。
+
+对话：
+"""
+
+
+def log(message: str) -> None:
+    """追加一行日志；日志写不进去也不能影响主流程。"""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+def read_state(session: str) -> dict:
+    path = STATE_DIR / f"{session}.json"
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(session: str, data: dict) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (STATE_DIR / f"{session}.json").write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+    except OSError:
+        pass
+
+
+def session_messages(agent: str, session: str, cwd: Path, transcript: str = "") -> list[str]:
+    """从各端的会话记录里取出对话文本，统一成「角色: 内容」的行。
+
+    Claude / Codex 的 hook 会直接给出 transcript_path，优先用它——按修改时间猜
+    最新文件在多个会话并行时会读到别人的对话。
+    """
+    if agent == "claude":
+        path = Path(transcript) if transcript else None
+        return _claude_messages(path, Path.home() / ".claude" / "projects")
+    if agent == "codex":
+        path = Path(transcript) if transcript else None
+        return _codex_messages(path, Path.home() / ".codex" / "sessions")
+    if agent == "zcode":
+        return _zcode_messages(Path.home() / ".zcode" / "cli" / "rollout" / f"model-io-{session}.jsonl")
+    return []
+
+
+def _claude_messages(path: Path | None, root: Path) -> list[str]:
+    """Claude Code 的 transcript 是单个 jsonl；没给路径就退回最新修改的那个。"""
+    if path is None:
+        files = sorted(root.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not files:
+            return []
+        path = files[0]
+    if not path.is_file():
+        return []
+    lines = []
+    for raw in path.read_text("utf-8", errors="replace").splitlines():
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if data.get("type") not in ("user", "assistant"):
+            continue
+        content = data.get("message", {}).get("content")
+        text = _flatten(content)
+        if text and not (data["type"] == "user" and is_injected(text)):
+            lines.append(f"{data['type']}: {text[:MAX_CHARS_PER_MESSAGE]}")
+    return lines
+
+
+def _codex_messages(path: Path | None, root: Path) -> list[str]:
+    """Codex 的 rollout 文件同理；hook 给的 transcript_path 优先。"""
+    if path is None:
+        files = sorted(root.rglob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not files:
+            return []
+        path = files[0]
+    if not path.is_file():
+        return []
+    lines = []
+    for raw in path.read_text("utf-8", errors="replace").splitlines():
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if data.get("type") != "response_item":
+            continue
+        payload = data.get("payload", {})
+        role = payload.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        text = _flatten(payload.get("content"))
+        if text and not (role == "user" and is_injected(text)):
+            lines.append(f"{role}: {text[:MAX_CHARS_PER_MESSAGE]}")
+    return lines
+
+
+def _zcode_messages(path: Path) -> list[str]:
+    """ZCode 的 rollout 存的是每次模型请求的 messages，按 messageOffset 切片。
+
+    最后一次请求通常是 `messagesKind: "tail"`，只带最近 64 条，里面可能一条 user 都没有
+    （工具调用密集时全是 assistant/tool），只读最后一条会丢掉用户说过的话。
+    所以把尾部若干次请求的切片按 messageOffset 回填成完整对话。
+
+    offset 回到 0 说明消息编号重新开始（压缩后重排）；不要因此清空已读到的内容——
+    压缩后的会话里用户原话只留在摘要消息里，它恰好位于重排后的前几条。
+    同一个 offset 被后续请求覆盖时以更晚的为准，这正是想要的。
+
+    文件能到几十 MB，只从尾部倒读有限行，别整份解析。
+    """
+    if not path.is_file():
+        return []
+    store: dict[int, dict] = {}
+    for raw in _tail_lines(path, 200):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        request = data.get("request", {})
+        messages = request.get("messages")
+        if not messages:
+            continue
+        offset = int(request.get("messageOffset") or 0)
+        for index, message in enumerate(messages):
+            store[offset + index] = message
+    lines = []
+    for index in sorted(store):
+        message = store[index]
+        role = message.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        text = _flatten(message.get("content"))
+        if text and not (role == "user" and is_injected(text)):
+            lines.append(f"{role}: {text[:MAX_CHARS_PER_MESSAGE]}")
+    return lines
+
+
+def _tail_lines(path: Path, count: int) -> list[str]:
+    """从文件末尾倒读，返回最后 count 行（按原顺序）。
+
+    每块 1MB，够装下几十条 rollout 记录；凑够行数就停，不碰文件开头。
+    """
+    block = 1 << 20
+    with open(path, "rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        position = handle.tell()
+        buffer = b""
+        while position > 0 and buffer.count(b"\n") <= count:
+            step = min(block, position)
+            position -= step
+            handle.seek(position)
+            buffer = handle.read(step) + buffer
+    return buffer.decode("utf-8", errors="replace").splitlines()[-count:]
+
+
+def _flatten(content) -> str:
+    """把各家不同的 content 结构压成纯文本。"""
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text"):
+            parts.append(str(item.get("text", "")))
+    return " ".join(part for part in parts if part).strip()
+
+
+# 各端都会把注入的上下文写成 user 消息（AGENTS.md、记忆索引、技能表、时间、工具回执）。
+# 这些不是用户说的话，送进提取器会让模型把「规则」或「工具输出」误当成「用户偏好」记下来。
+INJECTED_MARKERS = (
+    "Codebase and user instructions",
+    "The following workspace instructions",
+    "The following information describes your current session",
+    "A skill is a reusable set of task-specific instructions",
+    "<agent-memory>",
+    "Time sampled while preparing turn",
+    "<total_tokens>",
+    "<system-reminder>",
+    "<INSTRUCTIONS>",
+    "This session is being continued from a previous conversation",
+    "CRITICAL: Respond with TEXT ONLY",
+)
+
+
+def is_injected(text: str) -> bool:
+    """判断一条 user 消息是不是 harness 注入的上下文，而不是用户输入。
+
+    system-reminder 在 ZCode 里连工具回执都包在里面（Read 结果、后台任务通知），
+    一律当注入滤掉——这些内容对「用户是谁、用户纠正过什么」没有价值。
+    """
+    return any(marker in text for marker in INJECTED_MARKERS)
+
+
+def call_model(agent: str, prompt: str, cwd: Path) -> str:
+    """用当前端的 headless 模式分析对话，返回模型输出。"""
+    env = {**os.environ, "AGENT_MEMORY_EXTRACT": "1"}
+    exe = agent_command(agent)
+    if agent == "claude":
+        command = [exe, "-p"]
+    elif agent == "codex":
+        command = [exe, "exec", "--sandbox", "read-only", "--skip-git-repo-check",
+                   "--dangerously-bypass-hook-trust", "-"]
+    elif agent == "zcode":
+        # zcode 的 -p 从参数取 prompt，stdin 不生效，改走参数
+        command = [NODE, exe, "-p", prompt, "--cwd", str(cwd), "--mode", "yolo"]
+        prompt = ""
+    else:
+        return ""
+    if not exe:
+        # 该端命令没在配置里写，跳过；不能拿空命令去 subprocess.run 吓人
+        return ""
+    result = subprocess.run(
+        command,
+        input=prompt or None,
+        capture_output=True,
+        text=True,
+        cwd=str(cwd),
+        env=env,
+        timeout=180,
+    )
+    return result.stdout
+
+
+def parse_entries(output: str) -> list[dict] | None:
+    """从模型输出里抠出 JSON 数组；模型常加代码块围栏或前后废话，尽量容错。
+
+    返回 None 表示「解析失败」（输出被截断、不是 JSON），返回 [] 表示「模型明确说
+    没什么可记」。两者必须分开：调用方只在解析成功时才推进节流基线，否则一次
+    max-tokens 截断就会把整段对话标记成「已处理」，那些内容永远不再提取。
+    """
+    text = output.strip()
+    start = text.find("[")
+    end = text.rfind("]")
+    if start == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(text[start:end + 1])
+    except ValueError:
+        return None
+    if not isinstance(data, list):
+        return None
+    return [item for item in data if isinstance(item, dict) and item.get("slug") and item.get("desc")]
+
+
+def write_entries(entries: list[dict], cwd: Path, dry_run: bool) -> int:
+    """逐条写进记忆库；单条失败不影响其它条。"""
+    written = 0
+    for entry in entries:
+        slug = str(entry["slug"]).strip()
+        scope = ["--global"] if entry.get("scope") == "global" else []
+        command = [str(MEM), "add", slug, "--type", entry.get("type", "project"),
+                   "--desc", str(entry["desc"]), "--text", str(entry.get("text", ""))]
+        if dry_run:
+            log(f"[dry-run] {slug} ({entry.get('type')}, {entry.get('scope', 'project')}) — {entry['desc']}")
+            print(f"[dry-run] {slug} — {entry['desc']}")
+            written += 1
+            continue
+        # 必须给超时：mem 卡住时 extract 会一直等，插件侧 30 秒后只杀 extract，
+        # mem 孙进程留着并继续持有目录锁，之后所有 agent 的 add 都会阻塞。
+        try:
+            result = subprocess.run(command + scope, capture_output=True, text=True,
+                                    cwd=str(cwd), timeout=20)
+        except subprocess.TimeoutExpired:
+            log(f"写入超时 {slug}")
+            continue
+        if result.returncode == 0:
+            written += 1
+            log(f"写入 {slug} ({entry.get('type')}, {entry.get('scope', 'project')}) — {entry['desc']}")
+        else:
+            log(f"写入失败 {slug}: {result.stderr.strip()[:200]}")
+    return written
+
+
+def worth_extracting(state: dict, lines: list[str], min_messages: int) -> bool:
+    """判断这段对话是否值得再提取一次。
+
+    只比条数会被压缩卡死：会话聊到 200 条提取过一次，压缩后可见对话只剩 30 条，
+    30-200 为负，之后要等重新长到 204 条才恢复提取，期间所有新对话都不提取。
+    两个信号任一成立就当作「被压缩过」，此时条数比较没有意义，直接放行：
+      - 可见条数比上次记录的还少；
+      - 上次提取时的最后一条消息已经不在可见对话里。
+    没压缩过时照旧按新增条数节流。
+    """
+    if not lines or len(lines) < min_messages:
+        return False
+    count = int(state.get("count", 0))
+    previous = state.get("tail")
+    compacted = len(lines) < count or (isinstance(previous, str) and previous not in lines)
+    return compacted or len(lines) - count >= min_messages
+
+
+def dsh_prepare(session: str, min_interval: int, min_messages: int = MIN_MESSAGES) -> int:
+    """DSH 专用：把插件从 deriveMessages 抽出的对话行拼成 prompt 输出。
+
+    DSH 没有 headless CLI，模型只能由插件用宿主的 ctx.llm.stream() 调。
+    把「拼 prompt」和「解析并写入」拆成两条子命令，JS 侧不用复制一份提示词与格式约定；
+    对话文本也从 stdin 来——会话日志是 zstd 压缩的，插件内存里已有现成结构，没必要在 Python 里再解一遍。
+
+    注入过滤在这里再做一遍：插件侧只按角色筛，分不清「用户发言」和「注入的上下文」。
+    过滤后的条数记进 pending 文件，commit 时写进节流状态——用未过滤的条数会让注入块每轮都把计数撑大。
+    """
+    state = read_state(session)
+    if time.time() - float(state.get("at", 0)) < min_interval:
+        return 1
+    lines = [
+        line for line in sys.stdin.read().splitlines()
+        if line.strip() and not (line.startswith("user:") and is_injected(line))
+    ]
+    if not worth_extracting(state, lines, min_messages):
+        return 1
+    write_state(f"{session}.pending", {"count": len(lines), "tail": lines[-1]})
+    print(EXTRACT_PROMPT + "\n".join(lines[-MAX_MESSAGES:]), end="")
+    return 0
+
+
+def dsh_commit(session: str, cwd: Path) -> None:
+    """DSH 专用：从 stdin 读模型输出，解析后写入并推进节流状态。"""
+    output = sys.stdin.read() if sys.stdin is not None else ""
+    entries = parse_entries(output)
+    if entries is None:
+        # 输出不是合法 JSON（多半被 max-tokens 截断）：不推进基线、保留 pending，
+        # 下一轮还会重试这段对话。当成「没什么可记」会把整段标记成已处理，永久丢失。
+        log(f"{session}: 模型输出无法解析，保留基线重试")
+        return
+    if not entries:
+        log(f"{session}: 没有值得记的内容")
+    else:
+        written = write_entries(entries, cwd, dry_run=False)
+        log(f"{session}: 模型给出 {len(entries)} 条，写入 {written} 条")
+    # pending 由 prepare 写；模型失败或没跑 prepare 时保持原状态，下一轮还会重试
+    pending = read_state(f"{session}.pending")
+    if "count" in pending:
+        advanced = {"at": time.time(), "count": int(pending["count"])}
+        if "tail" in pending:
+            advanced["tail"] = pending["tail"]
+        write_state(session, advanced)
+        (STATE_DIR / f"{session}.pending.json").unlink(missing_ok=True)
+
+
+def hook_payload() -> dict:
+    """读 hook 从 stdin 传来的 JSON；没有 stdin（手动调用）就返回空。"""
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    try:
+        raw = sys.stdin.read()
+    except OSError:
+        return {}
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def in_extraction() -> bool:
+    """是否跑在「由提取自己拉起的模型会话」里。
+
+    extract 调 `zcode -p` 分析对话，那个会话结束时同样会触发 Stop hook、再调 extract，
+    一层层递归下去（实测 15 个会话同时卡在 180 秒超时）。各端 hook 自带的递归标记
+    只在自己那一层有效（Claude 的 stop_hook_active 在续跑时给，ZCode 的 stopHookActive
+    只在 hook 自己触发续跑时给），拦不住这种跨进程的调用链，只能靠环境变量传下去。
+    """
+    return os.environ.get("AGENT_MEMORY_EXTRACT") == "1"
+
+
+def detach(argv: list[str]) -> None:
+    """脱离父进程重跑自己，让 hook 立刻返回。
+
+    Stop hook 是同步等待的，模型分析动辄几十秒，留在 hook 里会把每轮回复都拖住，
+    还会撞上 hook 超时被杀。新会话（start_new_session）保证宿主清理进程组时不会带走它。
+    """
+    subprocess.Popen(
+        [sys.executable, str(SCRIPT), *argv, "--detached"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env={key: value for key, value in os.environ.items() if key != "AGENT_MEMORY_EXTRACT"},
+    )
+
+
+def take_lock(session: str):
+    """同一会话同时只跑一个提取；拿不到锁说明已经有一个在跑，直接退出。
+
+    锁文件会随会话数无界增长（每个会话一个 0 字节 .lock，代码里没有任何清理），
+    所以顺手做一次轮转：超过 PRUNE_AFTER 个时，删掉 7 天没动过的 .lock / .json。
+    只删旧文件，正在跑的会话锁是刚写过的，不会被动到。
+    """
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    prune_state()
+    handle = open(STATE_DIR / f"{session}.lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+# 状态文件超过这个数量才触发清理；平时不动，避免每次提取都扫目录
+PRUNE_AFTER = 200
+# 多久没更新的状态文件算过期
+PRUNE_AGE = 7 * 24 * 3600
+
+
+def prune_state() -> None:
+    """清掉长期不用的会话状态；任何异常都吞掉，不能影响提取。"""
+    try:
+        files = list(STATE_DIR.iterdir())
+        if len(files) < PRUNE_AFTER:
+            return
+        deadline = time.time() - PRUNE_AGE
+        for path in files:
+            if path.name == LOG.name or path.suffix not in (".json", ".lock"):
+                continue
+            try:
+                if path.stat().st_mtime < deadline:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="会话结束后自动提取记忆")
+    parser.add_argument("--agent", required=True, choices=["claude", "codex", "zcode", "dsh"])
+    parser.add_argument("--session", default="", help="会话 id；默认从 hook 输入取")
+    parser.add_argument("--cwd", default="", help="会话工作目录；默认从 hook 输入取")
+    parser.add_argument("--transcript", default="", help="会话记录文件；默认从 hook 输入取")
+    parser.add_argument("--min-interval", type=int, default=300, help="同会话两次提取的最小间隔秒数，默认 300")
+    parser.add_argument("--min-messages", type=int, default=MIN_MESSAGES, help="至少新增多少条对话才提取")
+    parser.add_argument("--dry-run", action="store_true", help="只打印会写什么，不真写")
+    parser.add_argument("--detached", action="store_true", help="内部用：已经在后台跑，别再 detach")
+    # DSH 专用两段式：插件调不了 CLI 的模型，只能自己调 ctx.llm.stream()，
+    # 于是把 prompt 和写库拆成两条子命令，共用同一份提示词与解析逻辑。
+    parser.add_argument("--prepare", action="store_true", help="DSH：输出 prompt 到 stdout，stdin 传对话行")
+    parser.add_argument("--commit", action="store_true", help="DSH：从 stdin 读模型输出并写入")
+    args = parser.parse_args()
+
+    if in_extraction():
+        return  # 这条链是提取自己拉起的会话，到此为止
+
+    if args.prepare or args.commit:
+        session = args.session or f"{args.agent}-default"
+        cwd = Path(args.cwd or os.getcwd())
+        # 这两条分支原来在 take_lock 之前就 return，DSH 路径完全没有锁。
+        # turn-stopping 是 fire-and-forget，上一轮提取还没跑完下一轮就可能开始，
+        # 没有锁时两次 prepare 会互相覆盖 pending 计数。
+        lock = take_lock(session)
+        if lock is None:
+            sys.exit(1)
+        try:
+            if args.prepare:
+                code = dsh_prepare(session, args.min_interval, args.min_messages)
+            else:
+                dsh_commit(session, cwd)
+                code = 0
+        finally:
+            lock.close()
+        sys.exit(code)
+
+    # hook 传的字段各端命名不同，统一在这里取
+    payload = hook_payload()
+    session_id = args.session or str(payload.get("session_id") or payload.get("sessionId") or "")
+    cwd_value = args.cwd or str(payload.get("cwd") or payload.get("working_directory") or "")
+    transcript = args.transcript or str(payload.get("transcript_path") or "")
+
+    cwd = Path(cwd_value or os.getcwd())
+    session = session_id or f"{args.agent}-default"
+
+    if not args.detached and not args.dry_run and sys.stdin is not None and not sys.stdin.isatty():
+        detach(["--agent", args.agent, "--session", session, "--cwd", str(cwd),
+                "--min-interval", str(args.min_interval), "--min-messages", str(args.min_messages),
+                *(["--transcript", transcript] if transcript else [])])
+        return
+
+    lock = take_lock(session)
+    if lock is None:
+        return
+    try:
+        extract(args, session, cwd, transcript)
+    finally:
+        lock.close()
+
+
+def extract(args, session: str, cwd: Path, transcript: str = "") -> None:
+    state = read_state(session)
+    now = time.time()
+
+    if not args.dry_run and now - float(state.get("at", 0)) < args.min_interval:
+        return
+
+    lines = session_messages(args.agent, session, cwd, transcript)
+    if not worth_extracting(state, lines, args.min_messages):
+        log(f"{session}: 未达提取条件（{len(lines)} 条），跳过")
+        return
+
+    prompt = EXTRACT_PROMPT + "\n".join(lines[-MAX_MESSAGES:])
+    output = call_model(args.agent, prompt, cwd)
+    if not output.strip():
+        log(f"{session}: 模型无输出")
+        return
+
+    entries = parse_entries(output)
+    if entries is None:
+        # 输出不是合法 JSON（多半被 max-tokens 截断）：不推进基线，下一轮重试
+        log(f"{session}: 模型输出无法解析，保留基线重试")
+        return
+    if not entries:
+        log(f"{session}: 没有值得记的内容")
+        write_state(session, {"at": now, "count": len(lines), "tail": lines[-1]})
+        return
+
+    written = write_entries(entries, cwd, args.dry_run)
+    log(f"{session}: 模型给出 {len(entries)} 条，写入 {written} 条")
+    write_state(session, {"at": now, "count": len(lines), "tail": lines[-1]})
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:  # 提取失败绝不影响会话
+        log(f"异常: {error}")
+    sys.exit(0)

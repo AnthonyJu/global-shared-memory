@@ -1,0 +1,9 @@
+{
+  "memoryRoot": "",
+  "toolDir": "",
+  "agents": {
+    "claude": "claude",
+    "codex": "",
+    "zcode": ""
+  }
+}

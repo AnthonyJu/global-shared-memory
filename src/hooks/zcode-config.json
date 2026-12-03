@@ -1,0 +1,30 @@
+{
+  "hooks": {
+    "enabled": true,
+    "events": {
+      "SessionStart": [
+        {
+          "matcher": "startup|resume|clear|compact|fork",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "<仓库>/src/mem index --budget 9000 --format json",
+              "timeout": 10
+            }
+          ]
+        }
+      ],
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "<仓库>/src/extract --agent zcode",
+              "timeout": 180
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
