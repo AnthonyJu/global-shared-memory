@@ -460,12 +460,15 @@ claude -p "回答两个字：测试"; sleep 20; tail -3 memory/.extract/extract.
 | 回复明显变慢 | 提取没走后台 | 看 `ps` 有没有 extract 挂在 hook 里；确认没加 `--detached` 的是 hook 那次调用 |
 | 提取会话成串 | 防递归失效 | 检查子进程有没有继承 `AGENT_MEMORY_EXTRACT=1`；`ps aux \| grep zcode-cli` 会看到多个 |
 | 提取什么都没写 | 节流命中或对话太短 | `memory/.extract/extract.log` 有原因；调小 `--min-messages` |
+| **官方 API 余额被扣** | ZCode 提取走了 `defaultModelSelection` 的兜底，直连自费 key | `grep -c api.deepseek.com ~/.zcode/cli/log/zcode-$(date +%F).jsonl` 确认；`extract` 已固定走 magpie，若复现检查 `zcode_personal_config()` 是否生成成功 |
+| 提取报 `Select a model` | 配置副本里的 `defaultModelSelection` 缺 `options.reasoningLevel` | 补上 `"options": {"reasoningLevel": "max"}` |
 
 ## 回滚
 
 - 三端 hook：删除对应配置里的 `mem index` 条目，或恢复 `install.py` 生成的 `*.bak-mem-*` 备份。
 - ZCode 原生记忆：恢复 `~/.zcode/v2/setting.json.bak-mem`，或在设置 › 记忆 › 工作区记忆重新打开。
 - 迁移是拷贝不是移动，`~/.zcode/cli/memories/` 原数据始终未动。
+- 提取模型固定：改 `extract` 里的 `ZCODE_MODEL` 常量；想恢复「跟随 ZCode 全局默认」就删掉 `zcode_personal_config()` 那段环境变量。用户的 `~/.zcode/v2/provider_config.json` 从来没被改过，不需要回滚。
 
 ## 维护约定
 
