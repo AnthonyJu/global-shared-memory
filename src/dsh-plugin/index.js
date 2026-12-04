@@ -255,7 +255,8 @@ async function extractMemories(ctx, agent, signal) {
 
   const lines = conversationLines(session)
   const cwd = sessionCwd(ctx, agent)
-  const prompt = await runExtract(['--prepare', '--session', sessionId], lines.join('\n'))
+  // --cwd 必须一起传：prepare 要按项目取现有索引交给模型判重，拿错目录会取到别的项目记忆
+  const prompt = await runExtract(['--prepare', '--session', sessionId, '--cwd', cwd], lines.join('\n'))
   if (prompt === '') return  // 节流命中或对话太短，prepare 返回非零
 
   const output = await streamText(llm, { provider, model, prompt, sessionId, signal })

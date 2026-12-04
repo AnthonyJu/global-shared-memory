@@ -107,6 +107,22 @@ finally:
     mem.ROOT = old_root
 check("渲染时剥掉索引里的闭合标签", out.count("</agent-memory>") == 1, out.count("</agent-memory>"))
 
+# --plain 只输出索引正文，不带注入包裹（自动提取要把索引塞进提示词）
+plain_args = mem.build_parser().parse_args(["index", "--plain", "--budget", "9000"])
+plain_root = Path(tempfile.mkdtemp())
+(plain_root / "global").mkdir()
+(plain_root / "global" / "MEMORY.md").write_text("# Memory Index\n- [plain-one](plain-one.md) — 测试\n", "utf-8")
+saved = mem.ROOT
+mem.ROOT = plain_root
+try:
+    plain_buf = io.StringIO()
+    with contextlib.redirect_stdout(plain_buf):
+        mem.cmd_index(plain_args)
+    plain_out = plain_buf.getvalue()
+finally:
+    mem.ROOT = saved
+check("--plain 不带注入包裹", "<agent-memory>" not in plain_out and "plain-one" in plain_out, plain_out[:60])
+
 # 大小写不敏感文件系统上，同一目录的大小写变体必须算出同一个 key
 case_root = Path(tempfile.mkdtemp())
 (case_root / "ProjectDir").mkdir()

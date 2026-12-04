@@ -67,9 +67,48 @@ slug 只能小写字母、数字、连字符，不超过 60 字符，同一项�
 范围 scope：只对当前项目成立写 "project"，换项目也成立写 "global"。
 
 没有值得记的就输出 []。只输出 JSON 数组，不要解释、不要代码块围栏。
-
-对话：
 """
+
+
+INDEX_BUDGET = 4000
+
+
+def existing_index(cwd: Path) -> str:
+    """取当前项目 + 全局的现有索引正文，供提取时判断是否重复。
+
+    失败一律返回空串：拿不到索引也要能提取，只是少了查重依据。
+    """
+    try:
+        result = subprocess.run(
+            [str(MEM), "index", "--budget", str(INDEX_BUDGET), "--plain"],
+            capture_output=True, text=True, cwd=str(cwd), timeout=10,
+        )
+        return result.stdout.strip() if result.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def build_prompt(lines: list[str], cwd: Path) -> str:
+    """拼提取提示词：规则 + 现有索引 + 对话。
+
+    把现有索引交给模型，它才能判断这轮说的是不是已有条目：是同一件事且有更新就
+    复用同一个 slug（add 会同名覆盖，旧正文备份到 trash），已经过时且没有替代内容
+    就输出 action=delete。不这么做的后果是新旧条目并存，旧信息永远留在库里。
+    """
+    prompt = EXTRACT_PROMPT
+    index = existing_index(cwd)
+    if index:
+        prompt += (
+            "已有记忆索引（当前项目 + 全局）：\n"
+            f"{index}\n\n"
+            "先看上面有没有跟这段对话说的是同一件事：\n"
+            "- 有，且本轮信息更新/更准确 → 复用该条目的 slug 输出，desc 和 text 写最新版本"
+            "（旧正文会自动备份到 trash）\n"
+            "- 有，但已被本轮取代或已失效、且没有替代内容 → 输出 "
+            '{"slug": "旧slug", "action": "delete"}\n'
+            "- 没有相关的 → 用新 slug\n\n"
+        )
+    return prompt + "对话：\n" + "\n".join(lines[-MAX_MESSAGES:])
 
 
 def log(message: str) -> None:
@@ -323,21 +362,41 @@ def parse_entries(output: str) -> list[dict] | None:
         return None
     if not isinstance(data, list):
         return None
-    return [item for item in data if isinstance(item, dict) and item.get("slug") and item.get("desc")]
+    entries = []
+    for item in data:
+        if not isinstance(item, dict) or not item.get("slug"):
+            continue
+        if str(item.get("action", "")).lower() == "delete":
+            # 删除旧条目只要求 slug，text/desc 可以没有
+            entries.append({"slug": item["slug"], "action": "delete",
+                            "scope": item.get("scope", "project")})
+        elif item.get("desc"):
+            entries.append(item)
+    return entries
 
 
-def write_entries(entries: list[dict], cwd: Path, dry_run: bool) -> int:
-    """逐条写进记忆库；单条失败不影响其它条。"""
+def write_entries(entries: list[dict], cwd: Path, dry_run: bool) -> tuple[int, int]:
+    """逐条写进记忆库；单条失败不影响其它条。返回 (写入条数, 删除条数)。"""
     written = 0
+    removed = 0
     for entry in entries:
         slug = str(entry["slug"]).strip()
         scope = ["--global"] if entry.get("scope") == "global" else []
-        command = [str(MEM), "add", slug, "--type", entry.get("type", "project"),
-                   "--desc", str(entry["desc"]), "--text", str(entry.get("text", ""))]
+        deleting = str(entry.get("action", "")).lower() == "delete"
+        command = (
+            [str(MEM), "forget", slug] if deleting
+            else [str(MEM), "add", slug, "--type", entry.get("type", "project"),
+                  "--desc", str(entry.get("desc", "")), "--text", str(entry.get("text", ""))]
+        )
         if dry_run:
-            log(f"[dry-run] {slug} ({entry.get('type')}, {entry.get('scope', 'project')}) — {entry['desc']}")
-            print(f"[dry-run] {slug} — {entry['desc']}")
-            written += 1
+            if deleting:
+                log(f"[dry-run] 删除 {slug}")
+                print(f"[dry-run] 删除 {slug}")
+                removed += 1
+            else:
+                log(f"[dry-run] {slug} ({entry.get('type')}, {entry.get('scope', 'project')}) — {entry['desc']}")
+                print(f"[dry-run] {slug} — {entry['desc']}")
+                written += 1
             continue
         # 必须给超时：mem 卡住时 extract 会一直等，插件侧 30 秒后只杀 extract，
         # mem 孙进程留着并继续持有目录锁，之后所有 agent 的 add 都会阻塞。
@@ -348,11 +407,15 @@ def write_entries(entries: list[dict], cwd: Path, dry_run: bool) -> int:
             log(f"写入超时 {slug}")
             continue
         if result.returncode == 0:
-            written += 1
-            log(f"写入 {slug} ({entry.get('type')}, {entry.get('scope', 'project')}) — {entry['desc']}")
+            if deleting:
+                removed += 1
+                log(f"删除 {slug} ({entry.get('scope', 'project')})")
+            else:
+                written += 1
+                log(f"写入 {slug} ({entry.get('type')}, {entry.get('scope', 'project')}) — {entry['desc']}")
         else:
-            log(f"写入失败 {slug}: {result.stderr.strip()[:200]}")
-    return written
+            log(f"{'删除' if deleting else '写入'}失败 {slug}: {result.stderr.strip()[:200]}")
+    return written, removed
 
 
 def worth_extracting(state: dict, lines: list[str], min_messages: int) -> bool:
@@ -373,7 +436,8 @@ def worth_extracting(state: dict, lines: list[str], min_messages: int) -> bool:
     return compacted or len(lines) - count >= min_messages
 
 
-def dsh_prepare(session: str, min_interval: int, min_messages: int = MIN_MESSAGES) -> int:
+def dsh_prepare(session: str, min_interval: int, min_messages: int = MIN_MESSAGES,
+                cwd: Path | None = None) -> int:
     """DSH 专用：把插件从 deriveMessages 抽出的对话行拼成 prompt 输出。
 
     DSH 没有 headless CLI，模型只能由插件用宿主的 ctx.llm.stream() 调。
@@ -393,7 +457,7 @@ def dsh_prepare(session: str, min_interval: int, min_messages: int = MIN_MESSAGE
     if not worth_extracting(state, lines, min_messages):
         return 1
     write_state(f"{session}.pending", {"count": len(lines), "tail": lines[-1]})
-    print(EXTRACT_PROMPT + "\n".join(lines[-MAX_MESSAGES:]), end="")
+    print(build_prompt(lines, cwd or Path.cwd()), end="")
     return 0
 
 
@@ -409,8 +473,8 @@ def dsh_commit(session: str, cwd: Path) -> None:
     if not entries:
         log(f"{session}: 没有值得记的内容")
     else:
-        written = write_entries(entries, cwd, dry_run=False)
-        log(f"{session}: 模型给出 {len(entries)} 条，写入 {written} 条")
+        written, removed = write_entries(entries, cwd, dry_run=False)
+        log(f"{session}: 模型给出 {len(entries)} 条，写入 {written} 条、删除 {removed} 条")
     # pending 由 prepare 写；模型失败或没跑 prepare 时保持原状态，下一轮还会重试
     pending = read_state(f"{session}.pending")
     if "count" in pending:
@@ -538,7 +602,7 @@ def main() -> None:
             sys.exit(1)
         try:
             if args.prepare:
-                code = dsh_prepare(session, args.min_interval, args.min_messages)
+                code = dsh_prepare(session, args.min_interval, args.min_messages, cwd)
             else:
                 dsh_commit(session, cwd)
                 code = 0
@@ -582,7 +646,7 @@ def extract(args, session: str, cwd: Path, transcript: str = "") -> None:
         log(f"{session}: 未达提取条件（{len(lines)} 条），跳过")
         return
 
-    prompt = EXTRACT_PROMPT + "\n".join(lines[-MAX_MESSAGES:])
+    prompt = build_prompt(lines, cwd)
     output = call_model(args.agent, prompt, cwd)
     if not output.strip():
         log(f"{session}: 模型无输出")
@@ -598,8 +662,8 @@ def extract(args, session: str, cwd: Path, transcript: str = "") -> None:
         write_state(session, {"at": now, "count": len(lines), "tail": lines[-1]})
         return
 
-    written = write_entries(entries, cwd, args.dry_run)
-    log(f"{session}: 模型给出 {len(entries)} 条，写入 {written} 条")
+    written, removed = write_entries(entries, cwd, args.dry_run)
+    log(f"{session}: 模型给出 {len(entries)} 条，写入 {written} 条、删除 {removed} 条")
     write_state(session, {"at": now, "count": len(lines), "tail": lines[-1]})
 
 

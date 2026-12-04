@@ -9,11 +9,17 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { apply, inject, MEM } from './index.js'
 
-/** 仓库根：MEM 指向 <root>/mem，extract 与它同级。 */
-const ROOT = dirname(MEM)
+/** 被测源码的根目录（本文件在 <root>/dsh-plugin 下）。
+ *
+ * 不能用插件解析出的 MEM：它来自配置文件里的 toolDir，在副本里跑自检会测到真源，
+ * 副本里的改动根本测不出来。
+ */
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const MEM_BIN = join(ROOT, 'mem')
 
 // 临时记忆库：两个项目，各有一条记忆，用来区分 cwd 走了哪条兜底
 const sandbox = mkdtempSync(join(tmpdir(), 'shared-memory-verify-'))
@@ -21,7 +27,7 @@ const projectA = join(sandbox, 'project-a')
 const projectB = join(sandbox, 'project-b')
 for (const [dir, slug] of [[projectA, 'alpha'], [projectB, 'beta']]) {
   mkdirSync(dir, { recursive: true })
-  execFileSync(MEM, ['add', slug, '--type', 'project', '--desc', `在 ${slug}`, '--text', '正文'], {
+  execFileSync(MEM_BIN, ['add', slug, '--type', 'project', '--desc', `在 ${slug}`, '--text', '正文'], {
     cwd: dir,
     env: { ...process.env, AGENT_MEMORY_ROOT: join(sandbox, 'memory') },
   })
@@ -253,10 +259,10 @@ const fakeSession = {
 turnStopping.handler({ agent: { session: fakeSession } })
 // 提取是 fire-and-forget，等它把文件写完
 for (let i = 0; i < 100; i += 1) {
-  if (execFileSync(MEM, ['list'], { cwd: extractCwd, encoding: 'utf8' }).includes('verify-commit-chinese')) break
+  if (execFileSync(MEM_BIN, ['list'], { cwd: extractCwd, encoding: 'utf8' }).includes('verify-commit-chinese')) break
   await new Promise((resolve) => setTimeout(resolve, 100))
 }
-const listed = execFileSync(MEM, ['list'], { cwd: extractCwd, encoding: 'utf8' })
+const listed = execFileSync(MEM_BIN, ['list'], { cwd: extractCwd, encoding: 'utf8' })
 check('turn-stopping 自动写入记忆', listed.includes('verify-commit-chinese'), listed.trim().split('\n')[0])
 
 // 9. --session 透传：节流状态必须按会话分文件，否则所有 DSH 会话共用一份
@@ -299,6 +305,42 @@ commitThrottle()
 check('压缩后条数骤降仍会提取', prepare(10))
 commitThrottle()
 check('压缩后再新增 2 条仍按节流跳过', prepare(12) === false)
+
+// 9c. 提取时要把现有索引给模型，并支持「复用 slug 覆盖」与「action=delete 删除」
+//
+// 不给索引，模型就不知道已有条目，每次重新起名，旧的「1」会一直留在库里；
+// 给了索引还要能覆盖（同 slug）和删除（action=delete），否则旧的永远清不掉。
+const mergeCwd = join(sandbox, 'project-merge')
+mkdirSync(mergeCwd, { recursive: true })
+const mergeSession = `verify-merge-${Date.now()}`
+const mergeEnv = { ...process.env }
+execFileSync(MEM_BIN, ['add', 'old-rule', '--type', 'project', '--desc', '旧的说法：用 1', '--text', '正文1'], {
+  cwd: mergeCwd, env: mergeEnv, stdio: ['ignore', 'ignore', 'ignore'],
+})
+const mergePrepare = execFileSync(
+  EXTRACT_BIN,
+  ['--agent', 'dsh', '--prepare', '--session', mergeSession, '--cwd', mergeCwd, '--min-interval', '0'],
+  { input: transcript(6), env: mergeEnv, cwd: mergeCwd, encoding: 'utf8' },
+)
+check('prepare 把现有索引给了模型', mergePrepare.includes('old-rule'), mergePrepare.length + ' 字符')
+check('prepare 说明了覆盖与删除规则',
+  mergePrepare.includes('复用该条目的 slug') && mergePrepare.includes('"action": "delete"'))
+
+// 同 slug = 覆盖更新（旧正文进 trash）
+execFileSync(EXTRACT_BIN, ['--agent', 'dsh', '--commit', '--session', mergeSession, '--cwd', mergeCwd], {
+  input: JSON.stringify([{ slug: 'old-rule', type: 'project', desc: '新的说法：用 2', text: '正文2', scope: 'project' }]),
+  env: mergeEnv, cwd: mergeCwd, stdio: ['pipe', 'ignore', 'ignore'],
+})
+const afterOverwrite = execFileSync(MEM_BIN, ['index', '--plain', '--budget', '2000'], { cwd: mergeCwd, env: mergeEnv, encoding: 'utf8' })
+check('同 slug 覆盖成新内容', afterOverwrite.includes('新的说法：用 2') && !afterOverwrite.includes('旧的说法：用 1'))
+
+// action=delete = 删掉旧条目
+execFileSync(EXTRACT_BIN, ['--agent', 'dsh', '--commit', '--session', mergeSession, '--cwd', mergeCwd], {
+  input: JSON.stringify([{ slug: 'old-rule', action: 'delete', scope: 'project' }]),
+  env: mergeEnv, cwd: mergeCwd, stdio: ['pipe', 'ignore', 'ignore'],
+})
+const afterDelete = execFileSync(MEM_BIN, ['index', '--plain', '--budget', '2000'], { cwd: mergeCwd, env: mergeEnv, encoding: 'utf8' })
+check('action=delete 删掉旧条目', !afterDelete.includes('old-rule'))
 
 // 10. 多行注入块不许漏进提取 prompt
 const leaked = prompts.filter((prompt) => prompt.includes('正文不许进提取器') || prompt.includes('## 只改真源'))
