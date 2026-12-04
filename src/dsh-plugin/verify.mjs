@@ -15,10 +15,12 @@ import { apply, inject, MEM } from './index.js'
 
 /** 被测源码的根目录（本文件在 <root>/dsh-plugin 下）。
  *
- * 不能用插件解析出的 MEM：它来自配置文件里的 toolDir，在副本里跑自检会测到真源，
- * 副本里的改动根本测不出来。
+ * 优先测「本文件所在的这一份源码」——否则在副本里跑自检会测到配置里的真源，
+ * 副本的改动根本测不出来。装进 profile 后没有同级 mem，退回收插件解析出的
+ * MEM 所在目录，这样已装副本也能跑。
  */
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const SOURCE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const ROOT = existsSync(join(SOURCE_ROOT, 'mem')) ? SOURCE_ROOT : dirname(MEM)
 const MEM_BIN = join(ROOT, 'mem')
 
 // 临时记忆库：两个项目，各有一条记忆，用来区分 cwd 走了哪条兜底
