@@ -37,6 +37,15 @@ def zcode_store() -> Path:
     """
     return STATE_DIR / "zcode"
 
+
+# ZCode 的模型选择：不给就按 provider 顺序取第一个可见模型（Bat() 的兜底）。
+# 那个兜底会落到官方 DeepSeek 直连上——2026-12-03/04 实测烧了官方 key 的余额。
+# 桌面端和 CLI 共用 provider_config.json，改它等于改用户全局设置，所以这里只给
+# 提取子进程一份带 defaultModelSelection 的副本，通过 CLI 的配置路径覆盖传入。
+ZCODE_BUILTIN_CONFIG = "/Applications/ZCode.app/Contents/Resources/config/provider/zcode-builtin.json"
+ZCODE_MODEL = {"providerId": "magpie", "modelId": "group/deepseek",
+               "options": {"reasoningLevel": "max"}}
+
 # 各端 headless 命令从配置读（见 sm_config.py），代码里不写死任何绝对路径
 NODE = shutil.which("node") or "node"
 
@@ -304,6 +313,32 @@ def is_injected(text: str) -> bool:
     return any(marker in text for marker in INJECTED_MARKERS)
 
 
+def zcode_personal_config() -> Path | None:
+    """生成提取专用的 ZCode 个人配置副本，里面写死 defaultModelSelection。
+
+    读用户的真实 provider_config.json 再覆盖一个字段，provider 列表和模型规格都保持一致，
+    只有默认模型不同。写不出来就返回 None，调用方退回原行为（不阻断提取）。
+    """
+    source = Path.home() / ".zcode" / "v2" / "provider_config.json"
+    try:
+        data = json.loads(source.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    config = data.setdefault("config", {})
+    if not isinstance(config, dict):
+        return None
+    config["defaultModelSelection"] = dict(ZCODE_MODEL)
+    target = zcode_store() / "provider_config.json"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+    except OSError:
+        return None
+    return target
+
+
 def call_model(agent: str, prompt: str, cwd: Path) -> str:
     """用当前端的 headless 模式分析对话，返回模型输出。"""
     env = {**os.environ, "AGENT_MEMORY_EXTRACT": "1"}
@@ -324,6 +359,11 @@ def call_model(agent: str, prompt: str, cwd: Path) -> str:
         # 指到独立目录后主库、任务索引、rollout 都不再新增，会话本身照常跑完。
         env["ZCODE_SESSION_DB"] = str(zcode_store() / "sessions.sqlite")
         env["ZCODE_STORAGE_DIR"] = str(zcode_store())
+        # 固定模型，别让它走「取第一个」的兜底。两份路径必须同时给，CLI 缺一个就报错。
+        personal = zcode_personal_config()
+        if personal is not None:
+            env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] = ZCODE_BUILTIN_CONFIG
+            env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = str(personal)
     else:
         return ""
     if not exe:

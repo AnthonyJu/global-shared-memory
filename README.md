@@ -198,6 +198,23 @@ sqlite3 ~/.zcode/v2/tasks-index.sqlite \
 
 标题是 prompt 的第一行，所以匹配串就是 `你是记忆提取器`。CLI 库 `~/.zcode/cli/db/db.sqlite` 里对应的 session 行可以不删——它们只喂 CLI 的 `/resume`，不显示在桌面列表。
 
+**ZCode 的提取模型必须钉死，否则会烧官方 key 的钱**。ZCode 没配 `defaultModelSelection` 时按 `providerOrder` 取第一个可见 provider 的第一个可选模型；`provider_config.json` 里若开着官方 DeepSeek（`api.deepseek.com` + 自费 key），提取就会直连它。2026-12-03/04 实测把官方余额烧成负数。
+
+`extract` 给 ZCode 子进程再设两个变量，只影响这次提取，不动用户的全局设置：
+
+```
+ZCODE_BUILTIN_PROVIDER_CONFIG_FILE   → App 内置 zcode-builtin.json
+ZCODE_PERSONAL_PROVIDER_CONFIG_FILE  → .extract/zcode/provider_config.json
+```
+
+后者是用户 `~/.zcode/v2/provider_config.json` 的副本，只覆盖一个字段：
+
+```json
+"defaultModelSelection": {"providerId": "magpie", "modelId": "group/deepseek", "options": {"reasoningLevel": "max"}}
+```
+
+两个注意点：两份路径必须同时给（CLI 缺一个就报错）；`options.reasoningLevel` 不能省，缺了会被判不可选、直接报「Select a model」。实测改完路由落在 `group/deepseek` 的成员（如 `trae-cn` / `workbuddy`），官方 key 零调用。
+
 ## 各 agent 怎么配
 
 三端配置都由 `install.py` 写入，DSH 手动两步。
