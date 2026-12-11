@@ -156,7 +156,9 @@ function lastUserText(messages) {
 async function readContext(cwd, query) {
   try {
     const args = ['context', '--budget', '4500']
-    if (query) args.push('--query', query)
+    // 必须用等号形式：query 取自用户消息，列表项常以 "-" 开头，
+    // 分开传会被 argparse 当成选项，报 expected one argument 后整层检索失效
+    if (query) args.push(`--query=${query}`)
     const { stdout } = await execFileAsync(MEM, args, { cwd, timeout: 5000 })
     const text = stdout.trim()
     if (text !== '') return text

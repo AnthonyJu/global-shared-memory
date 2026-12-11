@@ -378,6 +378,22 @@ check("归档不进 list", "new-one" not in _m2("list").stdout)
 check("归档不进 context", "new-one" not in _m2("context").stdout)
 
 
+# supersedes 来自模型输出，非法值必须忽略而不是拿去拼路径（否则能搬走库外文件）
+outside = ui_root / "outside"
+outside.mkdir(exist_ok=True)
+(outside / "secret.md").write_text("secret", "utf-8")
+bad_supersede = _mem("add", "evil-one", "--scope", project_scope["id"], "--type", "project",
+                     "--desc", "测试", "--text", "x", "--supersedes", "../../../outside/secret", cwd=ui_root)
+check("非法 supersedes 被忽略", bad_supersede.returncode == 0 and (outside / "secret.md").is_file(),
+      bad_supersede.stderr.strip()[:80])
+check("非法 supersedes 没进 trash",
+      not any(".." in path.name for path in (ui_root / "mem" / "trash").glob("*")))
+
+# 早期全局条目没有 project 字段，purge 预览要如实报出「不会动」的条数
+_mem("add", "legacy-global", "--scope", "global", "--type", "reference", "--desc", "旧条目", "--text", "x", cwd=ui_root)
+preview = _mem_json("purge", "--scope", project_scope["id"], "--dry-run", cwd=ui_root)
+check("purge 预览报出无归属全局条数", preview.get("unattributed", 0) >= 1, str(preview)[:120])
+
 print()
 if failures:
     raise SystemExit(f"{len(failures)} 项失败：{failures}")

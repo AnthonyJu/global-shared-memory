@@ -411,11 +411,7 @@ def tidy_prompt(entries: list[dict]) -> str:
 
 def valid_tidy_plan(plan: dict, entries: list[dict]) -> tuple[list[dict], list[str]]:
     """只接受指向真实条目的合并组与归档项，并套上单次上限。"""
-    known = {item["slug"] for item in entries}
-    merges = [item for item in plan.get("merge", [])
-              if isinstance(item, dict) and item.get("into") and isinstance(item.get("from"), list)
-              and len([slug for slug in item["from"] if slug in known]) >= 2][:TIDY_MERGE_LIMIT]
-    archives = [slug for slug in plan.get("archive", []) if slug in known][:TIDY_ARCHIVE_LIMIT]
+    merges, archives = valid_tidy_plan(plan, entries)
     return merges, archives
 
 
@@ -526,6 +522,9 @@ def undo_tidy(stamp: str) -> None:
             subprocess.run([str(MEM), "add", slug, "--scope", scope, "--type", kind,
                             "--desc", desc or slug, "--text", body],
                            capture_output=True, text=True, timeout=30)
+            # mem add 重建的 frontmatter 只有 name/desc/type，会丢掉 pinned/archived/updated/supersedes，
+            # 所以重建索引行之后再用快照覆盖回原文件，标记与时间才算真的还原
+            shutil.copy2(source, directory / f"{slug}.md")
             restored += 1
     for slug in plan.get("archive", []):
         subprocess.run([str(MEM), "archive", slug, "--scope", scope, "--off"],

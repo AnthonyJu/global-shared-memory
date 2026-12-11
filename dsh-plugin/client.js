@@ -522,7 +522,9 @@ window.__ModuleLoader__.load({
         h('div', { className: 'sm-right' },
           purge !== null
             ? h('div', { className: 'sm-banner', 'data-kind': 'warn' },
-                h('span', null, `${t.purgeConfirm}「${purgeLabel}」${purge.projectCount} 条项目记忆 + ${purge.globalCount} 条归属全局记忆，正文进 trash`),
+                h('span', null, `${t.purgeConfirm}「${purgeLabel}」${purge.projectCount} 条项目记忆 + ${purge.globalCount} 条归属全局记忆`
+                  + (purge.unattributed > 0 ? `（另有 ${purge.unattributed} 条无归属标记的全局记忆不会动）` : '')
+                  + '，正文进 trash'),
                 h('button', { className: 'sm-btn sm-btn-danger', disabled: busy, onClick: confirmPurge },
                   busy ? t.deleting : t.confirmDel),
                 h('button', { className: 'sm-btn', disabled: busy, onClick: () => setPurge(null) }, t.cancel),

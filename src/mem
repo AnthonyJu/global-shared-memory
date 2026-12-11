@@ -298,7 +298,16 @@ def cmd_add(args: argparse.Namespace) -> None:
         meta.append(f"  project: {project}")
     if getattr(args, "pin", False):
         meta.append("  pinned: true")
-    supersedes = [item.strip() for item in (getattr(args, "supersedes", "") or "").split(",") if item.strip()]
+    # supersedes 来自模型输出，拼路径前必须过校验，否则 "../../x" 能把库外文件搬进 trash
+    supersedes = []
+    for item in (getattr(args, "supersedes", "") or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if not SLUG.fullmatch(item) or ".." in item:
+            print(f"忽略非法的 supersedes：{item}", file=sys.stderr)
+            continue
+        supersedes.append(item)
     if supersedes:
         meta.append(f"  supersedes: [{', '.join(supersedes)}]")
     document = (
@@ -898,10 +907,18 @@ def cmd_purge(args: argparse.Namespace) -> None:
         raise SystemExit("不能整桶删除全局记忆")
     key = directory.name
     owned = owned_global_entries(key)
+    # 早期全局条目没有 metadata.project，purge 不会连带删它们，预览里要说清，免得以为已清干净
+    unattributed = 0
+    for path in sorted((ROOT / "global").glob("*.md")):
+        if path.name in ("MEMORY.md", "ARCHIVE.md"):
+            continue
+        if not entry_project(path):
+            unattributed += 1
     result = {
         "scope": key,
         "projectCount": len(scope_entries(directory)),
         "globalCount": len(owned),
+        "unattributed": unattributed,
         "global": [{"slug": item["slug"], "desc": item["desc"]} for item in owned],
         "done": False,
     }
