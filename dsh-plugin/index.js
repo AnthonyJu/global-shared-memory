@@ -43,14 +43,14 @@ function loadConfig() {
 }
 
 /** 工具目录：env > 配置 > 本文件上一级。
- * 源码布局下（<工具>/dsh-plugin/index.js）上一级就是工具目录，verify 直接跑得通；
+ * 源码布局下插件在 <工具>/dsh-plugin，而 mem / extract 在 <工具>/src，所以兜底要拼上 src；
  * 装进 profile 后上一级是 node_modules，必须在配置里写 toolDir 或设 SHARED_MEMORY_HOME。
  */
 const CONFIG = loadConfig()
 const TOOL_DIR =
   process.env.SHARED_MEMORY_HOME ||
   (typeof CONFIG.toolDir === 'string' && CONFIG.toolDir !== '' ? CONFIG.toolDir : '') ||
-  dirname(dirname(fileURLToPath(import.meta.url)))
+  join(dirname(dirname(fileURLToPath(import.meta.url))), 'src')
 
 /** mem 的绝对路径，由工具目录拼出。verify.mjs 也读这个值。 */
 export const MEM = join(TOOL_DIR, 'mem')
@@ -128,6 +128,42 @@ async function readIndex(cwd) {
   } catch {
     return ''
   }
+}
+
+/** 注入的上下文标记：这些消息不是用户说的话，不能拿去当检索关键词。 */
+const INJECTED_MARKERS = ['<system-reminder>', '<agent-memory>', 'Time sampled while preparing turn']
+
+/** 取最后一条真正的用户发言，作为分层注入的检索词。 */
+function lastUserText(messages) {
+  if (!Array.isArray(messages)) return ''
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message?.role !== 'user') continue
+    const text = (message.content ?? [])
+      .filter((block) => block?.type === 'text')
+      .map((block) => block.text)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (text === '') continue
+    if (INJECTED_MARKERS.some((marker) => text.includes(marker))) continue
+    return text.slice(0, 500)
+  }
+  return ''
+}
+
+/** 分层注入：常驻 + 项目最近 + 按这句话检索；失败或空输出时退回全量索引。 */
+async function readContext(cwd, query) {
+  try {
+    const args = ['context', '--budget', '4500']
+    if (query) args.push('--query', query)
+    const { stdout } = await execFileAsync(MEM, args, { cwd, timeout: 5000 })
+    const text = stdout.trim()
+    if (text !== '') return text
+  } catch {
+    // 退回下面的全量索引：新命令不可用时不能连记忆都不注入
+  }
+  return readIndex(cwd)
 }
 
 /** 组装一条带来源归因的 user 消息，来源标记为 shared-memory。
@@ -216,7 +252,8 @@ export async function apply(ctx) {
     if (session === undefined) return decision
     if (alreadyInjected(session) || hasMemoryBlock(decision.messages)) return decision
 
-    const text = await readIndex(sessionCwd(ctx, payload.agent))
+    const cwd = sessionCwd(ctx, payload.agent)
+    const text = await readContext(cwd, lastUserText(decision.messages))
     if (text === '') return decision
 
     const message = buildMessage(text, factory)
@@ -227,6 +264,11 @@ export async function apply(ctx) {
     extractMemories(ctx, payload.agent, payload.signal).catch((error) => {
       ctx.logger?.warn?.(`shared-memory: 记忆提取失败 ${String(error)}`)
     })
+  })
+
+  // 只读浏览面板的宿主半区。取不到 typert 就安静跳过，不影响注入与自动提取。
+  registerMemoryGateway(ctx).catch((error) => {
+    ctx.logger?.warn?.(`shared-memory: 浏览面板未启用 ${String(error)}`)
   })
 }
 
@@ -343,4 +385,184 @@ function runExtract(args, input) {
     child.stdin?.on('error', () => {})
     child.stdin?.end(input)
   })
+}
+
+/** typert 包身份：必须等于 npm 包名，客户端 $mount 的描述符 id 要与之对得上。 */
+const MEMORY_PKG = 'dsh-plugin-shared-memory'
+
+/** 身份 codec：结构由宿主 manifest 声明，客户端只需 parse 直通。 */
+function identityCodec(typeSymbol) {
+  return { mode: 'strict', typeSymbol, create: () => ({ parse: (value) => value }) }
+}
+
+const MEMORY_MANIFEST = {
+  package: MEMORY_PKG,
+  face: 'host',
+  schemas: [],
+  invocations: [
+    {
+      id: `${MEMORY_PKG}#sharedMemory/scopes`,
+      service: 'sharedMemory', namespace: 'sharedMemory', method: 'scopes',
+      invocation: { kind: 'direct' }, parameters: [],
+      result: identityCodec(`${MEMORY_PKG}#ScopesResult`),
+    },
+    {
+      id: `${MEMORY_PKG}#sharedMemory/entries`,
+      service: 'sharedMemory', namespace: 'sharedMemory', method: 'entries',
+      invocation: { kind: 'direct' },
+      parameters: [{ name: 'scope', wire: 'scope', source: 'json', codec: identityCodec(`${MEMORY_PKG}#ScopeId`) }],
+      result: identityCodec(`${MEMORY_PKG}#EntriesResult`),
+    },
+    {
+      id: `${MEMORY_PKG}#sharedMemory/purgePreview`,
+      service: 'sharedMemory', namespace: 'sharedMemory', method: 'purgePreview',
+      invocation: { kind: 'direct' },
+      parameters: [{ name: 'scope', wire: 'scope', source: 'json', codec: identityCodec(`${MEMORY_PKG}#ScopeId`) }],
+      result: identityCodec(`${MEMORY_PKG}#PurgeResult`),
+    },
+    {
+      id: `${MEMORY_PKG}#sharedMemory/purge`,
+      service: 'sharedMemory', namespace: 'sharedMemory', method: 'purge',
+      invocation: { kind: 'direct' },
+      parameters: [{ name: 'scope', wire: 'scope', source: 'json', codec: identityCodec(`${MEMORY_PKG}#ScopeId`) }],
+      result: identityCodec(`${MEMORY_PKG}#PurgeResult`),
+    },
+    {
+      id: `${MEMORY_PKG}#sharedMemory/mark`,
+      service: 'sharedMemory', namespace: 'sharedMemory', method: 'mark',
+      invocation: { kind: 'direct' },
+      parameters: [
+        { name: 'scope', wire: 'scope', source: 'json', codec: identityCodec(`${MEMORY_PKG}#ScopeId`) },
+        { name: 'slug', wire: 'slug', source: 'json', codec: identityCodec(`${MEMORY_PKG}#Slug`) },
+        { name: 'kind', wire: 'kind', source: 'json', codec: identityCodec(`${MEMORY_PKG}#MarkKind`) },
+        { name: 'on', wire: 'on', source: 'json', codec: identityCodec(`${MEMORY_PKG}#Bool`) },
+      ],
+      result: identityCodec(`${MEMORY_PKG}#WriteResult`),
+    },
+    {
+      id: `${MEMORY_PKG}#sharedMemory/read`,
+      service: 'sharedMemory', namespace: 'sharedMemory', method: 'read',
+      invocation: { kind: 'direct' },
+      parameters: [
+        { name: 'scope', wire: 'scope', source: 'json', codec: identityCodec(`${MEMORY_PKG}#ScopeId`) },
+        { name: 'slug', wire: 'slug', source: 'json', codec: identityCodec(`${MEMORY_PKG}#Slug`) },
+      ],
+      result: identityCodec(`${MEMORY_PKG}#ReadResult`),
+    },
+    {
+      id: `${MEMORY_PKG}#sharedMemory/save`,
+      service: 'sharedMemory', namespace: 'sharedMemory', method: 'save',
+      invocation: { kind: 'direct' },
+      parameters: [
+        { name: 'scope', wire: 'scope', source: 'json', codec: identityCodec(`${MEMORY_PKG}#ScopeId`) },
+        { name: 'slug', wire: 'slug', source: 'json', codec: identityCodec(`${MEMORY_PKG}#Slug`) },
+        { name: 'desc', wire: 'desc', source: 'json', codec: identityCodec(`${MEMORY_PKG}#Desc`) },
+        { name: 'type', wire: 'type', source: 'json', codec: identityCodec(`${MEMORY_PKG}#Type`) },
+        { name: 'body', wire: 'body', source: 'json', codec: identityCodec(`${MEMORY_PKG}#Body`) },
+      ],
+      result: identityCodec(`${MEMORY_PKG}#WriteResult`),
+    },
+    {
+      id: `${MEMORY_PKG}#sharedMemory/remove`,
+      service: 'sharedMemory', namespace: 'sharedMemory', method: 'forget',
+      invocation: { kind: 'direct' },
+      parameters: [
+        { name: 'scope', wire: 'scope', source: 'json', codec: identityCodec(`${MEMORY_PKG}#ScopeId`) },
+        { name: 'slug', wire: 'slug', source: 'json', codec: identityCodec(`${MEMORY_PKG}#Slug`) },
+      ],
+      result: identityCodec(`${MEMORY_PKG}#WriteResult`),
+    },
+  ],
+}
+
+/** 跑一条 mem 子命令并解析 JSON 输出；失败抛错，由远程层转成 { ok:false }。 */
+function runMemJson(args, timeout = 15000) {
+  return new Promise((resolve, reject) => {
+    execFile(MEM, args, { timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+      if (error) {
+        reject(error)
+        return
+      }
+      try {
+        resolve(JSON.parse(stdout))
+      } catch (parseError) {
+        reject(parseError)
+      }
+    })
+  })
+}
+
+/** 跑一条 mem 子命令，返回 stdout；失败时把 stderr 一起抛出去，界面能显示原因。 */
+function runMemText(args, timeout = 20000) {
+  return new Promise((resolve, reject) => {
+    execFile(MEM, args, { timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(String(stderr || error.message || error).trim()))
+        return
+      }
+      resolve(String(stdout).trim())
+    })
+  })
+}
+
+/** 注册浏览面板的宿主远程服务 sharedMemory。
+ *
+ * 客户端面板要读记忆，浏览器不能直接读盘，所以把 mem 的 scopes / entries / read
+ * 包成 Remote 方法。mem 仍是唯一真源，插件不复制解析逻辑。typert 取不到就返回，
+ * 不抛错——面板是可选能力，不能因为它缺席就连记忆注入都停。
+ */
+async function registerMemoryGateway(ctx) {
+  let mod
+  try {
+    mod = await import('@deepseek-ai/dsh-typert-protocol')
+  } catch {
+    return
+  }
+  const Base = mod?.TypertRemoteService
+  const typert = ctx.get?.('typert')
+  if (typeof Base !== 'function' || typert === undefined) return
+
+  class MemoryGateway extends Base {
+    constructor(context) {
+      super(context, 'sharedMemory')
+    }
+    scopes() {
+      return runMemJson(['scopes'])
+    }
+    entries(scope) {
+      return runMemJson(['entries', '--scope', String(scope)])
+    }
+    read(scope, slug) {
+      return runMemJson(['read', '--scope', String(scope), '--slug', String(slug)])
+    }
+    purgePreview(scope) {
+      return runMemJson(['purge', '--scope', String(scope), '--dry-run'])
+    }
+    purge(scope) {
+      return runMemJson(['purge', '--scope', String(scope)])
+    }
+    /** 保存：走 mem add，同 slug 覆盖，旧正文自动进 trash。 */
+    async save(scope, slug, desc, type, body) {
+      const path = await runMemText([
+        'add', String(slug), '--scope', String(scope), '--type', String(type),
+        '--desc', String(desc), '--text', String(body ?? ''),
+      ])
+      return { ok: true, path }
+    }
+    /** 打/去标记：kind 为 archived 走 mem archive，否则走 mem pin。 */
+    async mark(scope, slug, kind, on) {
+      const command = kind === 'archived' ? 'archive' : 'pin'
+      return runMemText([command, String(slug), '--scope', String(scope), ...(on ? [] : ['--off'])])
+    }
+
+    /** 删除：走 mem forget，正文移进 trash，可手动恢复。
+     * 方法名不能叫 remove——它和 typert 命名空间服务自身的成员冲突，注册时直接报
+     * `method "sharedMemory/remove" conflicts with its namespace service`。 */
+    async forget(scope, slug) {
+      const trashPath = await runMemText(['forget', String(slug), '--scope', String(scope)])
+      return { ok: true, path: trashPath }
+    }
+  }
+  new MemoryGateway(ctx)
+  ctx.effect(() => typert.register(MEMORY_MANIFEST), 'shared-memory: typert manifest')
 }

@@ -19,7 +19,7 @@ import { apply, inject, MEM } from './index.js'
  * 副本的改动根本测不出来。装进 profile 后没有同级 mem，退回收插件解析出的
  * MEM 所在目录，这样已装副本也能跑。
  */
-const SOURCE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const SOURCE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', 'src')
 const ROOT = existsSync(join(SOURCE_ROOT, 'mem')) ? SOURCE_ROOT : dirname(MEM)
 const MEM_BIN = join(ROOT, 'mem')
 
@@ -258,6 +258,11 @@ const fakeSession = {
     { role: 'assistant', content: [{ type: 'text', text: '好，我会放 _tmp' }] },
   ],
 }
+// 默认阈值是 20 条 / 4000 字（按「聊够了」判断），这里用临时配置压到 2 条，
+// 才能验证「turn-stopping → prepare → 调模型 → commit」这条链本身。
+const extractConfig = join(sandbox, 'extract-config.json')
+writeFileSync(extractConfig, JSON.stringify({ extract: { minInterval: 0, minMessages: 2, minChars: 0, thinChars: 0 } }))
+process.env.SHARED_MEMORY_CONFIG = extractConfig
 turnStopping.handler({ agent: { session: fakeSession } })
 // 提取是 fire-and-forget，等它把文件写完
 for (let i = 0; i < 100; i += 1) {
@@ -266,6 +271,7 @@ for (let i = 0; i < 100; i += 1) {
 }
 const listed = execFileSync(MEM_BIN, ['list'], { cwd: extractCwd, encoding: 'utf8' })
 check('turn-stopping 自动写入记忆', listed.includes('verify-commit-chinese'), listed.trim().split('\n')[0])
+delete process.env.SHARED_MEMORY_CONFIG
 
 // 9. --session 透传：节流状态必须按会话分文件，否则所有 DSH 会话共用一份
 const stateDir = join(sandbox, 'memory', '.extract')
@@ -285,7 +291,9 @@ const transcript = (n, offset = 0) =>
   Array.from({ length: n }, (_, i) => `${i % 2 === 0 ? 'user' : 'assistant'}: 第${i + offset}条`).join('\n')
 const prepare = (n, offset = 0) => {
   try {
-    execFileSync(EXTRACT_BIN, ['--agent', 'dsh', '--prepare', '--session', throttleSession, '--min-interval', '0'], {
+    execFileSync(EXTRACT_BIN, ['--agent', 'dsh', '--prepare', '--session', throttleSession,
+      // 时间与体量两条触发都关掉，只测「新增条数」这一条，断言才稳定
+      '--min-interval', '3600', '--min-messages', '4', '--min-chars', '999999', '--thin-chars', '0'], {
       input: transcript(n, offset), env: process.env, cwd: throttleCwd, stdio: ['pipe', 'ignore', 'ignore'],
     })
     return true
@@ -321,7 +329,8 @@ execFileSync(MEM_BIN, ['add', 'old-rule', '--type', 'project', '--desc', '旧的
 })
 const mergePrepare = execFileSync(
   EXTRACT_BIN,
-  ['--agent', 'dsh', '--prepare', '--session', mergeSession, '--cwd', mergeCwd, '--min-interval', '0'],
+  ['--agent', 'dsh', '--prepare', '--session', mergeSession, '--cwd', mergeCwd,
+    '--min-interval', '3600', '--min-messages', '4', '--min-chars', '999999', '--thin-chars', '0'],
   { input: transcript(6), env: mergeEnv, cwd: mergeCwd, encoding: 'utf8' },
 )
 check('prepare 把现有索引给了模型', mergePrepare.includes('old-rule'), mergePrepare.length + ' 字符')

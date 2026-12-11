@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Shared memory browser",
+    "description": "Browse shared-memory entries and their text across global and each project from the sidebar (read-only)."
+  }
+}

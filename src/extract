@@ -21,7 +21,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve()
 sys.path.insert(0, str(SCRIPT.parent))
-from sm_config import agent_command, memory_root  # noqa: E402  路径注入后才能 import 同目录模块
+from sm_config import agent_command, extract_settings, memory_root  # noqa: E402  路径注入后才能 import 同目录模块
 
 MEM = SCRIPT.parent / "mem"
 STATE_DIR = memory_root() / ".extract"
@@ -76,6 +76,7 @@ slug 只能小写字母、数字、连字符，不超过 60 字符，同一项�
 范围 scope：只对当前项目成立写 "project"，换项目也成立写 "global"。
 
 没有值得记的就输出 []。只输出 JSON 数组，不要解释、不要代码块围栏。
+闲聊、寒暄、一次性排障过程、还没有结论的基础调研，都不算值得记，输出 []。
 """
 
 
@@ -339,6 +340,200 @@ def zcode_personal_config() -> Path | None:
     return target
 
 
+# ── 记忆整理（tidy）：让模型判断哪些该合并、哪些该归档 ────────────────────
+# 淘汰不该由人逐条点：条目多了以后人工看不过来，模型能通读全部描述再决定。
+# 安全网：只允许「合并 + 归档」，不删除；单次有上限；执行前把原文件快照到
+# .extract/tidy-<stamp>/，--undo 能整批还原。
+TIDY_MERGE_LIMIT = 20
+TIDY_ARCHIVE_LIMIT = 30
+TIDY_ENTRY_LIMIT = 60
+TIDY_BODY_CHARS = 300
+
+TIDY_PROMPT = """你是记忆整理器。下面是一组长期记忆条目（slug、描述、正文摘要）。
+请找出重复或同主题的条目，合并成一条；找出已被后续事实取代的过时条目，归档。
+
+规则：
+- 只有确实在说同一件事时才合并，不同主题绝不合并。
+- 合并后的 slug 用能概括这组事实的新名字（小写字母、数字、连字符，不超过 60 字符）。
+- 合并后的正文保留原条目里所有仍然成立的事实，删掉重复表述，不添加新信息。
+- 归档只针对明显过时或被取代的条目，宁可少归档。
+- 每组最多合并 5 个原条目；拿不准就放进 keep。
+- 只输出 JSON，不要解释、不要代码块围栏：
+{"merge":[{"into":"新slug","type":"project","desc":"一行描述","text":"正文","from":["a","b"]}],
+ "archive":["slug"], "keep":["slug"]}
+"""
+
+
+def memory_root_dir() -> Path:
+    return STATE_DIR.parent
+
+
+def scope_dir(scope: str) -> Path:
+    """作用域 -> 目录：global 或 projects/<目录名>。"""
+    if scope == "global":
+        return memory_root_dir() / "global"
+    candidate = memory_root_dir() / "projects" / scope
+    if candidate.is_dir():
+        return candidate
+    raise SystemExit(f"未知作用域：{scope}")
+
+
+def list_entries(scope: str) -> list[dict]:
+    """借 mem 的只读命令取条目（含正文），不在这里复制索引解析逻辑。"""
+    result = subprocess.run(
+        [str(MEM), "entries", "--scope", scope, "--body"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode != 0:
+        raise SystemExit(f"读取条目失败：{result.stderr.strip()}")
+    return json.loads(result.stdout).get("entries", [])
+
+
+def parse_tidy(output: str) -> dict | None:
+    """解析模型输出；截断或格式不对返回 None（不做任何改动）。"""
+    start, end = output.find("{"), output.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(output[start:end + 1])
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def tidy_prompt(entries: list[dict]) -> str:
+    lines = []
+    for item in entries:
+        body = (item.get("body") or "").replace("\n", " ")[:TIDY_BODY_CHARS]
+        lines.append(f"- {item['slug']} ({item.get('type', 'project')}) — {item.get('desc', '')}\n  正文：{body}")
+    return TIDY_PROMPT + "\n条目：\n" + "\n".join(lines)
+
+
+def valid_tidy_plan(plan: dict, entries: list[dict]) -> tuple[list[dict], list[str]]:
+    """只接受指向真实条目的合并组与归档项，并套上单次上限。"""
+    known = {item["slug"] for item in entries}
+    merges = [item for item in plan.get("merge", [])
+              if isinstance(item, dict) and item.get("into") and isinstance(item.get("from"), list)
+              and len([slug for slug in item["from"] if slug in known]) >= 2][:TIDY_MERGE_LIMIT]
+    archives = [slug for slug in plan.get("archive", []) if slug in known][:TIDY_ARCHIVE_LIMIT]
+    return merges, archives
+
+
+def tidy(agent: str, scope: str, dry_run: bool) -> None:
+    """整理一个作用域：合并同主题、归档过时条目。"""
+    entries = [item for item in list_entries(scope) if not item.get("archived") and not item.get("pinned")]
+    if len(entries) < 4:
+        print(f"{scope}：只有 {len(entries)} 条可整理，跳过")
+        return
+    entries = entries[:TIDY_ENTRY_LIMIT]
+    prompt = tidy_prompt(entries)
+    if dry_run:
+        # dry-run 也要真的问模型，否则看不到它想合并哪些——只看条数没有决策价值
+        plan = parse_tidy(call_model(agent, prompt, scope_dir(scope)))
+        if plan is None:
+            print("模型输出无法解析")
+            return
+        merges, archives = valid_tidy_plan(plan, entries)
+        print(f"{scope}：可合并 {len(merges)} 组、可归档 {len(archives)} 条")
+        for item in merges:
+            print(f"  合并 → {item['into']}：{', '.join(item['from'])}")
+        if archives:
+            print(f"  归档：{', '.join(archives)}")
+        return
+    output = call_model(agent, prompt, scope_dir(scope))
+    plan = parse_tidy(output)
+    if plan is None:
+        log(f"tidy {scope}: 模型输出无法解析，未做任何改动")
+        print("模型输出无法解析，未做任何改动")
+        return
+
+    known = {item["slug"] for item in entries}
+    merges = [item for item in plan.get("merge", [])
+              if isinstance(item, dict) and item.get("into") and isinstance(item.get("from"), list)
+              and len([slug for slug in item["from"] if slug in known]) >= 2][:TIDY_MERGE_LIMIT]
+    archives = [slug for slug in plan.get("archive", []) if slug in known][:TIDY_ARCHIVE_LIMIT]
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    snapshot = STATE_DIR / f"tidy-{stamp}"
+    snapshot.mkdir(parents=True, exist_ok=True)
+    directory = scope_dir(scope)
+    for item in merges:
+        for slug in item["from"]:
+            source = directory / f"{slug}.md"
+            if source.is_file():
+                shutil.copy2(source, snapshot / f"{slug}.md")
+    for slug in archives:
+        source = directory / f"{slug}.md"
+        if source.is_file():
+            shutil.copy2(source, snapshot / f"{slug}.md")
+
+    done_merge, done_archive = [], []
+    for item in merges:
+        sources = [slug for slug in item["from"] if slug in known]
+        command = [str(MEM), "add", str(item["into"]), "--scope", scope,
+                   "--type", str(item.get("type") or "project"),
+                   "--desc", str(item.get("desc") or ""), "--text", str(item.get("text") or ""),
+                   "--supersedes", ",".join(sources)]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        if result.returncode == 0:
+            done_merge.append({"into": item["into"], "from": sources})
+        else:
+            log(f"tidy 合并失败 {item['into']}: {result.stderr.strip()[:200]}")
+    for slug in archives:
+        result = subprocess.run([str(MEM), "archive", slug, "--scope", scope],
+                                capture_output=True, text=True, timeout=30)
+        if result.returncode == 0:
+            done_archive.append(slug)
+
+    (snapshot / "plan.json").write_text(
+        json.dumps({"scope": scope, "merge": done_merge, "archive": done_archive}, ensure_ascii=False, indent=2),
+        "utf-8")
+    log(f"tidy {scope}: 合并 {len(done_merge)} 组、归档 {len(done_archive)} 条（快照 {snapshot.name}）")
+    print(f"合并 {len(done_merge)} 组、归档 {len(done_archive)} 条；快照：{snapshot}")
+    print(f"回滚：{SCRIPT} --tidy --undo {stamp}")
+
+
+def undo_tidy(stamp: str) -> None:
+    """按快照还原一次 tidy：还原被合并的条目、取消归档。"""
+    snapshot = STATE_DIR / f"tidy-{stamp}"
+    plan_path = snapshot / "plan.json"
+    if not plan_path.is_file():
+        raise SystemExit(f"找不到快照：{plan_path}")
+    plan = json.loads(plan_path.read_text("utf-8"))
+    scope = plan.get("scope", "global")
+    directory = scope_dir(scope)
+    restored = 0
+    for item in plan.get("merge", []):
+        subprocess.run([str(MEM), "forget", item["into"], "--scope", scope],
+                       capture_output=True, text=True, timeout=30)
+        for slug in item.get("from", []):
+            source = snapshot / f"{slug}.md"
+            if not source.is_file():
+                continue
+            shutil.copy2(source, directory / f"{slug}.md")
+            text = source.read_text("utf-8", errors="replace")
+            desc = ""
+            for line in text.splitlines():
+                if line.startswith("description:"):
+                    desc = line.split(":", 1)[1].strip()
+                    break
+            kind = "project"
+            for line in text.splitlines():
+                if line.strip().startswith("type:"):
+                    kind = line.split(":", 1)[1].strip()
+                    break
+            body = text.split("---", 2)[-1].strip() if text.startswith("---") else text
+            subprocess.run([str(MEM), "add", slug, "--scope", scope, "--type", kind,
+                            "--desc", desc or slug, "--text", body],
+                           capture_output=True, text=True, timeout=30)
+            restored += 1
+    for slug in plan.get("archive", []):
+        subprocess.run([str(MEM), "archive", slug, "--scope", scope, "--off"],
+                       capture_output=True, text=True, timeout=30)
+    log(f"tidy undo {stamp}: 还原 {restored} 条")
+    print(f"已回滚 {stamp}：还原 {restored} 条，取消归档 {len(plan.get('archive', []))} 条")
+
+
 def call_model(agent: str, prompt: str, cwd: Path) -> str:
     """用当前端的 headless 模式分析对话，返回模型输出。"""
     env = {**os.environ, "AGENT_MEMORY_EXTRACT": "1"}
@@ -458,26 +653,42 @@ def write_entries(entries: list[dict], cwd: Path, dry_run: bool) -> tuple[int, i
     return written, removed
 
 
-def worth_extracting(state: dict, lines: list[str], min_messages: int) -> bool:
-    """判断这段对话是否值得再提取一次。
+def new_lines(state: dict, lines: list[str]) -> list[str]:
+    """上次提取之后新增的对话行。
 
-    只比条数会被压缩卡死：会话聊到 200 条提取过一次，压缩后可见对话只剩 30 条，
-    30-200 为负，之后要等重新长到 204 条才恢复提取，期间所有新对话都不提取。
-    两个信号任一成立就当作「被压缩过」，此时条数比较没有意义，直接放行：
-      - 可见条数比上次记录的还少；
-      - 上次提取时的最后一条消息已经不在可见对话里。
-    没压缩过时照旧按新增条数节流。
+    压缩会让可见条数骤降（30-200 为负），此时按「全部都是新增」处理，
+    否则压缩之后要等重新长回原条数才恢复提取，期间所有新对话都丢。
     """
-    if not lines or len(lines) < min_messages:
-        return False
     count = int(state.get("count", 0))
     previous = state.get("tail")
     compacted = len(lines) < count or (isinstance(previous, str) and previous not in lines)
-    return compacted or len(lines) - count >= min_messages
+    return lines if compacted else lines[count:]
 
 
-def dsh_prepare(session: str, min_interval: int, min_messages: int = MIN_MESSAGES,
-                cwd: Path | None = None) -> int:
+def worth_extracting(state: dict, lines: list[str], settings: dict | None = None) -> bool:
+    """判断这段对话是否值得再提取一次。
+
+    三个触发条件取「或」，任一成立就提取——按「聊够了」判断，比按「时间到了」准：
+      - 新增条数 ≥ minMessages；
+      - 新增字符 ≥ minChars（11 条但聊得很实，也够）；
+      - 距上次 ≥ minInterval 且新增 ≥ thinChars（时间到了但只寒暄两句不算）。
+    另外两道闸：新增太薄（< thinChars 且条数不够）直接跳过；单会话次数到上限也跳过。
+    """
+    settings = settings or extract_settings()
+    fresh = new_lines(state, lines)
+    if not fresh:
+        return False
+    if int(state.get("runs", 0)) >= int(settings["maxPerSession"]):
+        return False
+    chars = sum(len(line) for line in fresh)
+    if len(fresh) < int(settings["minMessages"]) and chars < int(settings["minChars"]):
+        # 条数与体量都没到「聊够了」：只有时间到了且内容不算太薄才提取
+        elapsed = time.time() - float(state.get("at", 0))
+        return elapsed >= int(settings["minInterval"]) and chars >= int(settings["thinChars"])
+    return True
+
+
+def dsh_prepare(session: str, settings: dict, cwd: Path | None = None) -> int:
     """DSH 专用：把插件从 deriveMessages 抽出的对话行拼成 prompt 输出。
 
     DSH 没有 headless CLI，模型只能由插件用宿主的 ctx.llm.stream() 调。
@@ -488,15 +699,14 @@ def dsh_prepare(session: str, min_interval: int, min_messages: int = MIN_MESSAGE
     过滤后的条数记进 pending 文件，commit 时写进节流状态——用未过滤的条数会让注入块每轮都把计数撑大。
     """
     state = read_state(session)
-    if time.time() - float(state.get("at", 0)) < min_interval:
-        return 1
     lines = [
         line for line in sys.stdin.read().splitlines()
         if line.strip() and not (line.startswith("user:") and is_injected(line))
     ]
-    if not worth_extracting(state, lines, min_messages):
+    if not worth_extracting(state, lines, settings):
         return 1
     write_state(f"{session}.pending", {"count": len(lines), "tail": lines[-1]})
+    log(f"{session}: 触发提取（新增 {len(new_lines(state, lines))} 条）")
     print(build_prompt(lines, cwd or Path.cwd()), end="")
     return 0
 
@@ -518,7 +728,8 @@ def dsh_commit(session: str, cwd: Path) -> None:
     # pending 由 prepare 写；模型失败或没跑 prepare 时保持原状态，下一轮还会重试
     pending = read_state(f"{session}.pending")
     if "count" in pending:
-        advanced = {"at": time.time(), "count": int(pending["count"])}
+        advanced = {"at": time.time(), "count": int(pending["count"]),
+                    "runs": int(read_state(session).get("runs", 0)) + 1}
         if "tail" in pending:
             advanced["tail"] = pending["tail"]
         write_state(session, advanced)
@@ -614,22 +825,48 @@ def prune_state() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="会话结束后自动提取记忆")
-    parser.add_argument("--agent", required=True, choices=["claude", "codex", "zcode", "dsh"])
+    # 不给默认值的话 --undo 也要带 --agent，而回滚根本不需要模型
+    parser.add_argument("--agent", default="claude", choices=["claude", "codex", "zcode", "dsh"])
     parser.add_argument("--session", default="", help="会话 id；默认从 hook 输入取")
     parser.add_argument("--cwd", default="", help="会话工作目录；默认从 hook 输入取")
     parser.add_argument("--transcript", default="", help="会话记录文件；默认从 hook 输入取")
-    parser.add_argument("--min-interval", type=int, default=300, help="同会话两次提取的最小间隔秒数，默认 300")
-    parser.add_argument("--min-messages", type=int, default=MIN_MESSAGES, help="至少新增多少条对话才提取")
+    settings = extract_settings()
+    parser.add_argument("--min-interval", type=int, default=settings["minInterval"],
+                        help="时间触发：距上次提取多少秒后允许提取（还要有新增内容）")
+    parser.add_argument("--min-messages", type=int, default=settings["minMessages"],
+                        help="条数触发：新增多少条对话就提取，不等时间")
+    parser.add_argument("--min-chars", type=int, default=settings["minChars"],
+                        help="体量触发：新增多少字符就提取，不等条数")
+    parser.add_argument("--thin-chars", type=int, default=settings["thinChars"],
+                        help="新增字符少于这个数视为太薄，时间触发也不算")
     parser.add_argument("--dry-run", action="store_true", help="只打印会写什么，不真写")
     parser.add_argument("--detached", action="store_true", help="内部用：已经在后台跑，别再 detach")
     # DSH 专用两段式：插件调不了 CLI 的模型，只能自己调 ctx.llm.stream()，
     # 于是把 prompt 和写库拆成两条子命令，共用同一份提示词与解析逻辑。
+    parser.add_argument("--tidy", action="store_true", help="整理记忆：让模型合并同主题、归档过时条目")
+    parser.add_argument("--scope", default="global", help="tidy 的作用域：global 或项目目录名")
+    parser.add_argument("--undo", default="", help="按快照时间戳回滚一次 tidy")
     parser.add_argument("--prepare", action="store_true", help="DSH：输出 prompt 到 stdout，stdin 传对话行")
     parser.add_argument("--commit", action="store_true", help="DSH：从 stdin 读模型输出并写入")
     args = parser.parse_args()
 
+    settings = {
+        "minInterval": args.min_interval,
+        "minMessages": args.min_messages,
+        "minChars": args.min_chars,
+        "thinChars": args.thin_chars,
+        "maxPerSession": extract_settings()["maxPerSession"],
+    }
+
     if in_extraction():
         return  # 这条链是提取自己拉起的会话，到此为止
+
+    if args.tidy or args.undo:
+        if args.undo:
+            undo_tidy(args.undo)
+        else:
+            tidy(args.agent, args.scope, args.dry_run)
+        return
 
     if args.prepare or args.commit:
         session = args.session or f"{args.agent}-default"
@@ -642,7 +879,7 @@ def main() -> None:
             sys.exit(1)
         try:
             if args.prepare:
-                code = dsh_prepare(session, args.min_interval, args.min_messages, cwd)
+                code = dsh_prepare(session, settings, cwd)
             else:
                 dsh_commit(session, cwd)
                 code = 0
@@ -662,6 +899,7 @@ def main() -> None:
     if not args.detached and not args.dry_run and sys.stdin is not None and not sys.stdin.isatty():
         detach(["--agent", args.agent, "--session", session, "--cwd", str(cwd),
                 "--min-interval", str(args.min_interval), "--min-messages", str(args.min_messages),
+                "--min-chars", str(args.min_chars), "--thin-chars", str(args.thin_chars),
                 *(["--transcript", transcript] if transcript else [])])
         return
 
@@ -682,7 +920,7 @@ def extract(args, session: str, cwd: Path, transcript: str = "") -> None:
         return
 
     lines = session_messages(args.agent, session, cwd, transcript)
-    if not worth_extracting(state, lines, args.min_messages):
+    if not worth_extracting(state, lines, settings):
         log(f"{session}: 未达提取条件（{len(lines)} 条），跳过")
         return
 

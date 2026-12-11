@@ -12,6 +12,12 @@
 ```
 global-shared-memory/
 ├── README.md / FLOW.md               # 文档
+├── dsh-plugin/                       # DSH 原生插件：注入 + 自动提取 + 浏览面板
+│   ├── index.js                      # 宿主侧：pre-step 注入、turn-stopping 提取、Remote 服务
+│   ├── client.js                     # 客户端面板（侧栏入口 + 主区页面）
+│   ├── package.json                  # dsh.bundle.patch / dsh.client 声明
+│   ├── locale/                       # 插件元信息（中/英）
+│   └── verify.mjs                    # 离线自检，不需要模型
 └── src/
     ├── mem                     # CLI 真源（Python 3 标准库，无依赖）
     ├── extract                 # 每轮结束后自动提取记忆（四端共用）
@@ -24,10 +30,7 @@ global-shared-memory/
     │   ├── claude-settings.json
     │   ├── codex-hooks.json
     │   └── zcode-config.json
-    └── dsh-plugin/             # DSH 原生插件（agent/pre-step 注入 + turn-stopping 提取）
-        ├── index.js
-        ├── package.json
-        └── verify.mjs          # 离线自检，不需要模型
+    └── config.example.json     # 见上
 ```
 
 存储在 `memoryRoot`（默认是本仓库同级的 `memory/`），内容不进 git：
@@ -118,7 +121,14 @@ metadata:
 | `mem move <slug> [--global]` | 在项目级和全局之间搬一条，索引同步更新 |
 | `mem stats` | 列出各项目的条目数、索引大小、闲置天数 |
 | `mem prune --days 30 [--keep 20] [--desc-limit 120] [--drop] [--dry-run]` | 压缩闲置项目的记忆 |
-| `mem doctor` | 检查存储和三端接入状态 |
+| `mem context [--query Q] [--plain]` | 分层注入块：常驻 + 项目最近 + 按问题检索（DSH 用） |
+| `mem scopes` | JSON：所有作用域与条目数（面板用） |
+| `mem entries --scope S [--body]` | JSON：一个作用域的条目元数据（面板用） |
+| `mem read --scope S --slug X` | JSON：一条记忆的正文与标记（面板用） |
+| `mem purge --scope S [--dry-run]` | 删除整个项目的记忆，连带删归属于它的全局条目 |
+| `mem pin <slug> [--scope S] [--off]` | 钉住：每次注入都带这条 |
+| `mem archive <slug> [--scope S] [--off]` | 归档：不再注入，正文保留 |
+| `mem doctor` | 检查存储、四端接入与 type 合法性 |
 
 内容也可以走 stdin：`echo "正文" | mem add foo --type project --desc "一句话"`。
 
@@ -154,7 +164,15 @@ tail -f memory/.extract/extract.log                    # 看每轮的结果
 | ZCode | `events.Stop` | `node zcode.cjs -p ... --cwd ...`（会话写独立库，不进桌面任务列表） |
 | DSH | 插件监听 `agent/turn-stopping` | 宿主 `ctx.llm.stream()`，两段式调 `extract --prepare` / `--commit` |
 
-节流：同一会话距上次提取不足 300 秒、或新增对话不足 4 条，直接跳过。这两个值可用 `--min-interval` / `--min-messages` 调。
+节流（三选一，任一成立就提取）：
+
+| 条件 | 默认值 | 说明 |
+|---|---|---|
+| 新增条数 | ≥ 20 条 | 聊够一个完整话题 |
+| 新增字符 | ≥ 4000 字 | 条数少但聊得实（单条最多计 2000 字） |
+| 距上次时间 | ≥ 1800 秒且新增 ≥ 600 字 | 长时间慢聊也会总结 |
+
+另有两道闸：新增不足 600 字且条数没到 20 直接跳过（不调模型）；单会话上限 8 次。全部可在 `~/.config/global-shared-memory/config.json` 的 `extract` 段覆盖（`minInterval` / `minMessages` / `minChars` / `thinChars` / `maxPerSession`）。
 
 **提取时会先看现有记忆**。提示词里除了最近 60 条对话，还会带上当前项目 + 全局的现有索引（`mem index --plain --budget 4000`），要求模型先判断这段对话说的是不是已有条目：
 
@@ -295,7 +313,7 @@ desktop profile 由 Electron 独占，`install.py` 只打印步骤。自写插�
 cd ~/.dsh/profiles/desktop
 NODE=~/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node
 PNPM=~/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.cjs
-$NODE $PNPM add file:<仓库>/src/dsh-plugin
+$NODE $PNPM add file:<仓库>/dsh-plugin
 ```
 
 **2. 加进 bundles 列表**。`~/.dsh/profiles/desktop/package.json` 的 `dsh.profile.bundles` 末尾加包名：
@@ -317,7 +335,7 @@ rm -rf node_modules/dsh-plugin-shared-memory && $NODE $PNPM install
 
 为什么这样挂：profile 里 5 个真插件（`dsh-context` / `dsh-pet` / `dsh-free-search` / `dsh-better-sidebar` / `dsh-skill-mcp-panel`）都是这个结构——包内自带 `cordis.patch.yml`，`package.json` 里用 `dsh.bundle.patch` 指过去，profile 只在 `bundles` 里列包名。`dsh-pet` 的注释还写明：entry 的 `id` 必须与包名一致，DSH STORE 上架预检按它比对 entryIds，裸名会和别的插件撞行标识。
 
-离线自检（不需要启动 DSH）：`node src/dsh-plugin/verify.mjs`（装进 profile 后在 `~/.dsh/profiles/desktop` 下跑 `node node_modules/dsh-plugin-shared-memory/verify.mjs`），26 项覆盖首轮注入、次轮不重复、注入位置、cwd 三级兜底、消息 id、命令绝对路径、重启恢复不重复注入、旧注入被压缩后重新注入、同一进程内压缩后重注入，以及自动提取链路：`llm` 不进 `inject`、`--session` 按会话分文件、多行注入块不漏进 prompt、节流提前退出不崩（EPIPE）、subagent 会话不触发提取、压缩后节流不被卡死、截断输出不推进基线。
+离线自检（不需要启动 DSH）：`node dsh-plugin/verify.mjs`（装进 profile 后在 `~/.dsh/profiles/desktop` 下跑 `node node_modules/dsh-plugin-shared-memory/verify.mjs`），30 项覆盖首轮注入、次轮不重复、注入位置、cwd 三级兜底、消息 id、命令绝对路径、重启恢复不重复注入、旧注入被压缩后重新注入、同一进程内压缩后重注入，以及自动提取链路：`llm` 不进 `inject`、`--session` 按会话分文件、多行注入块不漏进 prompt、节流提前退出不崩（EPIPE）、subagent 会话不触发提取、压缩后节流不被卡死、截断输出不推进基线。
 
 自动提取的易错点（`verify.mjs` 全部用 Proxy 模拟 cordis 语义，就是为了让这一类能被离线测出来——普通对象假 ctx 会把 `ctx.llm` / `ctx.workingDirectory` 当成正常属性，测不出 cordis 对未 inject 服务抛异常的行为）：
 
@@ -333,6 +351,17 @@ rm -rf node_modules/dsh-plugin-shared-memory && $NODE $PNPM install
 
 
 **注入位置**：记忆块排在 AGENTS.md 之后。DSH 官方 `dsh-agent-instructions` 把 AGENTS.md 插在「最后一条 claimed 消息之后」，本插件用同一位置，两种情况都成立——本插件先执行时插到 claimed 之后（官方插件随后把 AGENTS.md 插到同一位置，结果 AGENTS.md 在前），本插件后执行时直接插在已有的 AGENTS.md 消息后面。**不要加 `{prepend: true}`**：那会让记忆块抢到 AGENTS.md 之前。
+
+### 浏览面板
+
+插件 0.3.0 起带一个只读+可编辑的面板，入口在左侧顶部功能图标行（「共享记忆」，书签图标），点开占满主区：
+
+- 左栏：作用域（全局 + 各项目，显示可读路径与条目数；鼠标悬停行尾出现垃圾桶按钮，可删除整个项目记忆并连带删归属它的全局条目）
+- 右上：条目列表（最新在上、搜索、`含归档` 开关；常驻/已归档有条目标记）
+- 右下：正文；未选中时显示作用域概览（路径、条数、类型分布、最近三条）
+- 详情头：`钉住` / `归档` / `编辑` / `删除`；编辑走 `mem add --scope`（旧正文进 `trash/`），删除走 `mem forget`
+
+面板通过宿主 `Remote` 服务 `sharedMemory` 调用 `mem` 的 `scopes` / `entries` / `read` / `save` / `mark` / `forget` / `purgePreview` / `purge`，不在客户端复制索引解析逻辑。改完 `client.js` 必须重装 profile + `set_plugin` 关→开，并 bump `package.json` 的 `version`——DSH 按版本缓存客户端 bundle，不 bump 就看不到变化。
 
 ### 各端注入位置实测（2026-12-02）
 
@@ -394,6 +423,22 @@ mem prune --days 30             # 执行
 
 建议节奏：每月跑一次 `mem stats` 看有没有堆积，`prune --days 90` 处理半年没碰的项目。
 
+### 模型自动整理（tidy）
+
+`prune` 只按时间压缩，不管内容是否重复。重复条目（同一件事被记了三四遍）用 `tidy` 交给模型判断：
+
+```bash
+extract --tidy --scope global --dry-run   # 只看模型想合并/归档哪些
+extract --tidy --scope global             # 执行
+extract --tidy --undo 20261208-195340     # 按快照整批回滚
+```
+
+- 模型读该作用域全部条目（跳过 `pinned` / 已归档，单次最多 60 条），输出 `{"merge":[…],"archive":[…],"keep":[…]}`。
+- **只允许合并和归档，不允许删除**；合并走 `mem add --supersedes`，归档走 `mem archive`。
+- 单次上限：合并 20 组、归档 30 条，超出留到下次。
+- 执行前把涉及的文件快照到 `memory/.extract/tidy-<stamp>/`，`--undo` 能把合并和归档全部还原。
+- 模型输出解析失败时**不做任何改动**，只记日志。
+
 ## 注入格式
 
 ```
@@ -410,6 +455,18 @@ mem prune --days 30             # 执行
 
 全局 + 项目都有时按 3:7 分配预算；只有一份时用全部预算。
 
+### DSH 用分层注入
+
+`mem context` 不再一次性塞整份索引（旧做法只能按写入时间截断，400 条里只覆盖约 13%），改成三层：
+
+| 层 | 内容 | 预算 |
+|---|---|---|
+| 常驻 | `pinned` 条目 + `type: user` 的偏好 | 1200 字 |
+| 项目 | 当前项目最近 12 条 + 「还有 N 条，用 mem search 查」 | 1800 字 |
+| 检索 | 拿用户这句话做二元切分 OR 匹配，命中前 8 条 | 1500 字 |
+
+插件在 `agent/pre-step` 里取最后一条真实用户消息当检索词；`mem context` 失败或输出为空时自动退回旧的 `mem index --budget 9000`，最坏情况不比以前差。
+
 ## 验证
 
 单条命令自检：
@@ -417,7 +474,7 @@ mem prune --days 30             # 执行
 ```bash
 python3 src/test_mem.py          # 37 项离线断言
 src/mem doctor                   # 存储 + 四端接入状态
-node src/dsh-plugin/verify.mjs   # DSH 插件离线验证（26 项，含提取链路）
+node dsh-plugin/verify.mjs   # DSH 插件离线验证（30 项，含提取与分层注入）
 ```
 
 无头端到端（不改任何东西，直接看模型上下文）：

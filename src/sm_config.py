@@ -70,3 +70,25 @@ def agent_command(agent: str) -> str:
     else:
         default = ""
     return (load_config().get("agents") or {}).get(agent) or default
+
+
+# 自动提取的节流默认值。写进配置文件的 extract 段即可覆盖，不用改代码。
+EXTRACT_DEFAULTS = {
+    "minInterval": 1800,      # 距上次提取至少多少秒（时间到了且内容够厚才提取）
+    "minMessages": 20,        # 新增对话达到多少条就提取，不等时间
+    "minChars": 4000,         # 新增对话达到多少字符就提取，不等条数
+    "thinChars": 600,         # 新增内容少于这个数视为「太薄」，两种触发都不算
+    "maxPerSession": 8,       # 单会话最多提取几次
+}
+
+
+def extract_settings() -> dict:
+    """读自动提取的节流设置：配置 extract 段覆盖默认值，非法值回落默认。"""
+    configured = load_config().get("extract")
+    settings = dict(EXTRACT_DEFAULTS)
+    if isinstance(configured, dict):
+        for key in settings:
+            value = configured.get(key)
+            if isinstance(value, int) and value >= 0:
+                settings[key] = value
+    return settings

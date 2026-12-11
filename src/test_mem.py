@@ -247,6 +247,137 @@ bad = Path(tempfile.mkdtemp())
 (bad / "bad.md").write_bytes(b"---\nname: bad\ndescription: \xff\n---\n\n\xff\xfe")
 check("坏编码可读", "\ufffd" in mem.read_text(bad / "bad.md"))
 
+# ── 浏览界面只读查询：scopes / entries / read + 项目元数据 ────────────────
+import json as _json
+import subprocess as _subprocess
+
+ui_root = Path(tempfile.mkdtemp())
+ui_env = {**os.environ, "AGENT_MEMORY_ROOT": str(ui_root / "mem")}
+ui_proj = ui_root / "proj-a"
+ui_proj.mkdir(parents=True)
+
+
+def _mem(*argv, cwd):
+    return _subprocess.run([str(MEM_PATH), *argv], capture_output=True, text=True, cwd=str(cwd), env=ui_env)
+
+
+def _mem_json(*argv, cwd):
+    result = _mem(*argv, cwd=cwd)
+    return _json.loads(result.stdout) if result.returncode == 0 else None
+
+
+_mem("add", "ui-one", "--type", "project", "--desc", "项目一", "--text", "正文一", cwd=ui_proj)
+scopes = _mem_json("scopes", cwd=ui_proj)["scopes"]
+check("scopes 含 global 与项目", any(s["kind"] == "global" for s in scopes) and any(s["kind"] == "project" for s in scopes))
+project_scope = next(s for s in scopes if s["kind"] == "project")
+check("项目元数据记了可读路径", project_scope.get("path") == str(ui_proj.resolve()), str(project_scope.get("path")))
+
+entries = _mem_json("entries", "--scope", project_scope["id"], cwd=ui_proj)["entries"]
+check("entries 列出条目且带类型", any(e["slug"] == "ui-one" and e["type"] == "project" for e in entries), str(entries)[:80])
+
+detail = _mem_json("read", "--scope", project_scope["id"], "--slug", "ui-one", cwd=ui_proj)
+check("read 返回正文与描述", detail["body"].strip() == "正文一" and detail["desc"] == "项目一", str(detail)[:80])
+
+# 死链（索引里有、正文被删）不应出现在 entries
+(ui_proj / "MEMORY.md").write_text("# Memory Index\n- [ui-one](ui-one.md) — 项目一\n- [ghost](ghost.md) — 已删\n", "utf-8")
+entries2 = _mem_json("entries", "--scope", project_scope["id"], cwd=ui_proj)["entries"]
+check("entries 跳过死链", [e["slug"] for e in entries2] == ["ui-one"], str([e["slug"] for e in entries2]))
+
+# 未知作用域要报错而不是乱读
+bad_scope = _mem("entries", "--scope", "../../etc", cwd=ui_proj)
+check("拒绝未知作用域", bad_scope.returncode != 0, bad_scope.stderr.strip()[:60])
+
+# 面板编辑：--scope 原地改同一 slug，旧正文进 trash
+_mem("add", "ui-one", "--scope", project_scope["id"], "--type", "feedback",
+     "--desc", "改过的描述", "--text", "改过的正文", cwd=ui_root)
+edited = _mem_json("read", "--scope", project_scope["id"], "--slug", "ui-one", cwd=ui_root)
+check("面板改条目生效", edited["desc"] == "改过的描述" and edited["type"] == "feedback"
+      and edited["body"].strip() == "改过的正文", str(edited)[:80])
+check("覆盖前旧正文进了 trash",
+      any(path.name.endswith("ui-one.md") for path in (ui_root / "mem" / "trash").glob("*")))
+
+# 面板删除：--scope forget
+_mem("forget", "ui-one", "--scope", project_scope["id"], cwd=ui_root)
+check("面板删除生效", _mem_json("entries", "--scope", project_scope["id"], cwd=ui_root)["entries"] == [])
+
+
+# ── 整项目删除 + 全局归属 ────────────────────────────────────────────────
+pur_root = Path(tempfile.mkdtemp())
+pur_env = {**os.environ, "AGENT_MEMORY_ROOT": str(pur_root / "mem")}
+pur_a = pur_root / "proj-a"
+pur_b = pur_root / "proj-b"
+for directory in (pur_a, pur_b):
+    directory.mkdir(parents=True)
+
+
+def _pur_mem(*argv, cwd):
+    return _subprocess.run([str(MEM_PATH), *argv], capture_output=True, text=True, cwd=str(cwd), env=pur_env)
+
+
+_pur_mem("add", "a-fact", "--type", "project", "--desc", "A 的事实", "--text", "A", cwd=pur_a)
+_pur_mem("add", "a-global", "--type", "user", "--desc", "从 A 写的全局", "--text", "G", "--global", cwd=pur_a)
+_pur_mem("add", "b-fact", "--type", "project", "--desc", "B 的事实", "--text", "B", cwd=pur_b)
+_pur_mem("add", "b-global", "--type", "user", "--desc", "从 B 写的全局", "--text", "G2", "--global", cwd=pur_b)
+
+global_dir = pur_root / "mem" / "global"
+a_meta = (global_dir / "a-global.md").read_text("utf-8")
+b_meta = (global_dir / "b-global.md").read_text("utf-8")
+check("全局条目记了归属项目", "project: " in a_meta and "project: " in b_meta, a_meta.splitlines()[4] if len(a_meta.splitlines()) > 4 else "")
+
+scopes = _json.loads(_pur_mem("scopes", cwd=pur_a).stdout)["scopes"]
+a_scope = next(item for item in scopes if item["kind"] == "project" and "proj-a" in item["id"])
+
+preview = _json.loads(_pur_mem("purge", "--scope", a_scope["id"], "--dry-run", cwd=pur_a).stdout)
+check("purge 预览统计正确", preview["projectCount"] == 1 and preview["globalCount"] == 1 and preview["done"] is False, str(preview)[:100])
+check("purge 预览不动文件", (pur_root / "mem" / "projects" / a_scope["id"]).is_dir())
+
+done = _json.loads(_pur_mem("purge", "--scope", a_scope["id"], cwd=pur_a).stdout)
+check("purge 执行成功", done["done"] is True and "trash" in done, str(done)[:80])
+check("项目目录已移走", not (pur_root / "mem" / "projects" / a_scope["id"]).is_dir())
+check("归属全局条目已删", not (global_dir / "a-global.md").is_file())
+check("别的项目的全局条目没动", (global_dir / "b-global.md").is_file())
+check("删除的东西在 trash 里", any("a-global" in item.name for item in (pur_root / "mem" / "trash").glob("*")))
+
+
+# ── P0–P2：描述限长、作用域提示、分层注入、标记与取代 ─────────────────────
+p2_root = Path(tempfile.mkdtemp())
+p2_env = {**os.environ, "AGENT_MEMORY_ROOT": str(p2_root / "mem")}
+p2_proj = p2_root / "proj"
+p2_proj.mkdir(parents=True)
+
+
+def _m2(*argv):
+    return _subprocess.run([str(MEM_PATH), *argv], capture_output=True, text=True, cwd=str(p2_proj), env=p2_env)
+
+
+_m2("add", "long-desc", "--type", "feedback", "--desc", "字" * 200, "--text", "x")
+long_line = next(line for line in _m2("list").stdout.splitlines() if "long-desc" in line)
+check("描述限长 80 字", len(long_line.split("— ")[-1]) <= 81, str(len(long_line)))
+
+_m2("add", "global-rule", "--type", "user", "--desc", "全局规则", "--text", "g", "--global")
+miss = _m2("show", "global-rule")
+check("show 提示 --global", miss.returncode != 0 and "--global" in miss.stderr, miss.stderr.strip()[:60])
+
+_m2("add", "proj-rule", "--type", "project", "--desc", "项目规则", "--text", "p", "--pin")
+context = _m2("context", "--query", "项目规则是什么").stdout
+check("context 有常驻层", "常驻记忆" in context)
+check("context 有项目层", "项目记忆" in context)
+check("pinned 进常驻层", "proj-rule" in context)
+
+_m2("add", "old-one", "--type", "project", "--desc", "旧事实", "--text", "1")
+_m2("add", "new-one", "--type", "project", "--desc", "新事实", "--text", "2", "--supersedes", "old-one")
+scope_id = _json.loads(_m2("scopes").stdout)["scopes"][1]["id"]
+after = _json.loads(_m2("entries", "--scope", scope_id).stdout)["entries"]
+slugs = [item["slug"] for item in after]
+check("supersedes 移走旧条目", "old-one" not in slugs and "new-one" in slugs, str(slugs))
+
+_m2("archive", "new-one")
+archived = {item["slug"]: item for item in _json.loads(_m2("entries", "--scope", scope_id).stdout)["entries"]}
+check("archive 打上标记", archived["new-one"]["archived"] is True)
+check("归档不进 list", "new-one" not in _m2("list").stdout)
+check("归档不进 context", "new-one" not in _m2("context").stdout)
+
+
 print()
 if failures:
     raise SystemExit(f"{len(failures)} 项失败：{failures}")
