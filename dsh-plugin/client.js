@@ -179,6 +179,7 @@ window.__ModuleLoader__.load({
       const [entries, setEntries] = useState([])
       const [issues, setIssues] = useState(null)
       const [onlyIssues, setOnlyIssues] = useState(false)
+      const lintSeq = useRef(0)
       const [entriesLoading, setEntriesLoading] = useState(false)
       const [slug, setSlug] = useState(null)
       const [detail, setDetail] = useState(null)
@@ -220,9 +221,10 @@ window.__ModuleLoader__.load({
           const list = data.entries || []
           if (!alive.current) return
           setEntries(list)
+          const seq = ++lintSeq.current
           call('lint', id)
-            .then((report) => { if (alive.current) setIssues((report || {})[id] || {}) })
-            .catch(() => { if (alive.current) setIssues({}) })
+            .then((report) => { if (alive.current && seq === lintSeq.current) setIssues((report || {})[id] || {}) })
+            .catch(() => { if (alive.current && seq === lintSeq.current) setIssues({}) })
           // 索引末尾是最新一条：直接选中它，右下角一进来就有内容，不留一块空白
           if (list.length > 0) {
             const newest = list[list.length - 1].slug

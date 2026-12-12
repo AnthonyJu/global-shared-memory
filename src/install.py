@@ -17,7 +17,9 @@ HOME = Path.home()
 HERE = Path(__file__).resolve().parent
 MEM = HERE / "mem"
 DSH_PLUGIN = HERE / "dsh-plugin"
-COMMAND = f"{MEM} index --budget 9000"
+# 三端也走分层注入：常驻（pinned + user）+ 项目最近 12 条 + 按需 search。
+# SessionStart 拿不到用户第一句话，检索层用不上，但比原来 9000 字全量截断更聚焦。
+COMMAND = f"{MEM} context --budget 4500"
 COMMAND_JSON = f"{COMMAND} --format json"
 EXTRACT = HERE / "extract"
 MATCHER = "startup|resume|clear|compact|fork"
@@ -69,6 +71,7 @@ def upsert(groups: list, timeout: int | None, command: str = COMMAND) -> list:
             hook
             for hook in group.get("hooks", [])
             if "mem index" not in hook.get("command", "")
+            and "mem context" not in hook.get("command", "")
         ]
         if hooks:
             kept.append({**group, "hooks": hooks})
@@ -89,7 +92,7 @@ def upsert_stop(groups: list, command: str, timeout: int | None) -> list:
         hooks = [
             hook
             for hook in group.get("hooks", [])
-            if "shared-memory/extract" not in hook.get("command", "")
+            if str(EXTRACT) not in hook.get("command", "")
         ]
         if hooks:
             kept.append({**group, "hooks": hooks})

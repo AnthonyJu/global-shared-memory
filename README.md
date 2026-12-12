@@ -19,7 +19,10 @@ global-shared-memory/
 │   ├── locale/                       # 插件元信息（中/英）
 │   └── verify.mjs                    # 离线自检，不需要模型
 └── src/
-    ├── mem                     # CLI 真源（Python 3 标准库，无依赖）
+    ├── mem                     # CLI 入口：命令分发（Python 3 标准库，无依赖）
+    ├── mem_core.py             # 路径、索引格式与通用工具
+    ├── mem_index.py            # 索引维护与分层注入
+    ├── mem_query.py            # 检索、体检、链接建议
     ├── extract                 # 每轮结束后自动提取记忆（四端共用）
     ├── install.py              # 把注入配置写进 Claude / Codex / ZCode（默认 dry-run）
     ├── sm_config.py            # 统一配置加载（路径与各端 headless 命令）
@@ -30,7 +33,6 @@ global-shared-memory/
     │   ├── claude-settings.json
     │   ├── codex-hooks.json
     │   └── zcode-config.json
-    └── config.example.json     # 见上
 ```
 
 存储在 `memoryRoot`（默认是本仓库同级的 `memory/`），内容不进 git：

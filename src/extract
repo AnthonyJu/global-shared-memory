@@ -533,6 +533,101 @@ def undo_tidy(stamp: str) -> None:
     print(f"已回滚 {stamp}：还原 {restored} 条，取消归档 {len(plan.get('archive', []))} 条")
 
 
+LINK_PROMPT = """你是记忆库的链接编辑。下面是一对可能被合并的条目，判断它们是否讲同一件事。
+只输出 JSON：{"link": true/false, "into": "保留哪条的slug", "from": "被取代的slug"}。
+讲同一件事（同一结论的更新版、重复记录）才 link=true；只是主题相关但结论不同就 false。
+只输出 JSON，不要解释。
+
+"""
+
+
+def link_apply(agent: str, scope: str, dry_run: bool) -> None:
+    """让模型判断 suggest-links 的候选，真的把重复条目合并掉（带快照可回滚）。"""
+    rows = json.loads(subprocess.run(
+        [str(MEM), "suggest-links", "--scope", scope, "--json"],
+        capture_output=True, text=True, timeout=60,
+    ).stdout)
+    if not rows:
+        print(f"{scope}：没有可合并的候选")
+        return
+    directory = scope_dir(scope)
+    prompt = LINK_PROMPT + "\n".join(
+        f"- {row['from']} → {row['to']}（共享词：{'、'.join(row['terms'])}）" for row in rows[:TIDY_MERGE_LIMIT]
+    )
+    output = call_model(agent, prompt, directory)
+    start, end = output.find("{"), output.rfind("}")
+    try:
+        decisions = json.loads(output[start:end + 1]) if start >= 0 and end > start else None
+    except ValueError:
+        decisions = None
+    if not isinstance(decisions, list):
+        # 有些模型只回一个对象，包成列表
+        decisions = [decisions] if isinstance(decisions, dict) else []
+    accepted = []
+    seen = set()
+    for item in decisions:
+        if not isinstance(item, dict) or item.get("link") is not True:
+            continue
+        if item.get("into") not in {row["to"] for row in rows}:
+            continue
+        if item.get("from") not in {row["from"] for row in rows}:
+            continue
+        if item["from"] in seen:
+            continue
+        seen.add(item["from"])
+        accepted.append(item)
+    if not accepted:
+        print(f"{scope}：模型没有确认任何合并")
+        return
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    snapshot = STATE_DIR / f"link-{stamp}"
+    snapshot.mkdir(parents=True, exist_ok=True)
+    for item in accepted:
+        source = directory / f"{item['from']}.md"
+        if source.is_file():
+            shutil.copy2(source, snapshot / source.name)
+    if dry_run:
+        print(f"{scope}：可合并 {len(accepted)} 组（dry-run，未写入）")
+        for item in accepted:
+            print(f"  {item['from']} → {item['into']}")
+        return
+    for item in accepted:
+        subprocess.run([str(MEM), "forget", item["from"], "--scope", scope],
+                       capture_output=True, text=True, timeout=30)
+    (snapshot / "plan.json").write_text(
+        json.dumps({"scope": scope, "links": accepted}, ensure_ascii=False, indent=2), "utf-8")
+    log(f"link-apply {scope}: 合并 {len(accepted)} 组（快照 {snapshot.name}）")
+    print(f"{scope}：合并 {len(accepted)} 组；回滚：{SCRIPT} --link-apply --undo {stamp}")
+
+
+def undo_link_apply(stamp: str) -> None:
+    """回滚一次 link-apply：从快照还原被合并的旧条目。"""
+    snapshot = STATE_DIR / f"link-{stamp}"
+    plan = snapshot / "plan.json"
+    if not plan.is_file():
+        raise SystemExit(f"找不到快照：{snapshot}")
+    scope = json.loads(plan.read_text("utf-8")).get("scope", "global")
+    directory = scope_dir(scope)
+    restored = 0
+    for source in snapshot.glob("*.md"):
+        if source.name == "plan.json":
+            continue
+        # 只拷回文件不够，索引行也要重建，否则 entries / context 看不到这条
+        text = source.read_text("utf-8", errors="replace")
+        desc, kind = "", "project"
+        for line in text.splitlines():
+            if line.startswith("description:"):
+                desc = line.split(":", 1)[1].strip()
+            elif line.strip().startswith("type:"):
+                kind = line.split(":", 1)[1].strip()
+        body = text.split("---", 2)[-1].strip() if text.startswith("---") else text
+        subprocess.run([str(MEM), "add", source.stem, "--scope", scope, "--type", kind,
+                        "--desc", desc or source.stem, "--text", body],
+                       capture_output=True, text=True, timeout=30)
+        restored += 1
+    print(f"已回滚 {stamp}：还原 {restored} 条")
+
+
 def call_model(agent: str, prompt: str, cwd: Path) -> str:
     """用当前端的 headless 模式分析对话，返回模型输出。"""
     env = {**os.environ, "AGENT_MEMORY_EXTRACT": "1"}
@@ -843,6 +938,7 @@ def main() -> None:
     # DSH 专用两段式：插件调不了 CLI 的模型，只能自己调 ctx.llm.stream()，
     # 于是把 prompt 和写库拆成两条子命令，共用同一份提示词与解析逻辑。
     parser.add_argument("--tidy", action="store_true", help="整理记忆：让模型合并同主题、归档过时条目")
+    parser.add_argument("--link-apply", action="store_true", help="让模型判断 suggest-links 候选并合并重复条目")
     parser.add_argument("--scope", default="global", help="tidy 的作用域：global 或项目目录名")
     parser.add_argument("--undo", default="", help="按快照时间戳回滚一次 tidy")
     parser.add_argument("--prepare", action="store_true", help="DSH：输出 prompt 到 stdout，stdin 传对话行")
@@ -860,9 +956,14 @@ def main() -> None:
     if in_extraction():
         return  # 这条链是提取自己拉起的会话，到此为止
 
-    if args.tidy or args.undo:
+    if args.undo and getattr(args, "link_apply", False):
+        undo_link_apply(args.undo)
+        return
+    if args.tidy or args.undo or getattr(args, "link_apply", False):
         if args.undo:
             undo_tidy(args.undo)
+        elif getattr(args, "link_apply", False):
+            link_apply(args.agent, args.scope, args.dry_run)
         else:
             tidy(args.agent, args.scope, args.dry_run)
         return
