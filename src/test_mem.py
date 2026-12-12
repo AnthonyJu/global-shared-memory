@@ -394,6 +394,29 @@ _mem("add", "legacy-global", "--scope", "global", "--type", "reference", "--desc
 preview = _mem_json("purge", "--scope", project_scope["id"], "--dry-run", cwd=ui_root)
 check("purge 预览报出无归属全局条数", preview.get("unattributed", 0) >= 1, str(preview)[:120])
 
+# 链接：出链 / 反链 / 断链
+_mem("add", "link-a", "--type", "project", "--desc", "链接甲", "--text", "见 [[link-b]] 与 [[ghost-one]]", cwd=ui_proj)
+_mem("add", "link-b", "--type", "project", "--desc", "链接乙", "--text", "被引用", cwd=ui_proj)
+links_out = _mem("links", "link-a", cwd=ui_proj)
+check("links 列出出链并标缺失", "link-b" in links_out.stdout and "（缺失）" in links_out.stdout,
+      links_out.stdout[:80])
+links_back = _mem("links", "link-b", cwd=ui_proj)
+check("links 列出反链", "link-a" in links_back.stdout.split("反链")[-1], links_back.stdout[:80])
+
+lint = _mem_json("lint", "--scope", project_scope["id"], "--json", cwd=ui_proj)
+check("lint 报出断链", any("ghost-one" in item for item in (lint or {}).get(project_scope["id"], {}).get("broken", [])),
+      str(lint)[:120])
+
+# 索引自愈：正文删掉后索引漂移，doctor --fix 按文件重建
+scope_dir = ui_root / "mem" / "projects" / project_scope["id"]
+(scope_dir / "link-b.md").unlink()
+drift = _mem("index", "--budget", "900", cwd=ui_proj)
+check("索引漂移会警告", "重建" in drift.stderr, drift.stderr[:80])
+_mem("doctor", "--fix", cwd=ui_proj)
+rows = [line for line in (scope_dir / "MEMORY.md").read_text("utf-8").splitlines() if line.startswith("- [")]
+files = [p for p in scope_dir.glob("*.md") if p.name not in ("MEMORY.md", "ARCHIVE.md")]
+check("doctor --fix 重建索引", len(rows) == len(files), f"{len(rows)} 行 vs {len(files)} 个文件")
+
 print()
 if failures:
     raise SystemExit(f"{len(failures)} 项失败：{failures}")

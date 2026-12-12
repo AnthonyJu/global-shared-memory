@@ -128,9 +128,34 @@ metadata:
 | `mem purge --scope S [--dry-run]` | 删除整个项目的记忆，连带删归属于它的全局条目 |
 | `mem pin <slug> [--scope S] [--off]` | 钉住：每次注入都带这条 |
 | `mem archive <slug> [--scope S] [--off]` | 归档：不再注入，正文保留 |
-| `mem doctor` | 检查存储、四端接入与 type 合法性 |
+| `mem doctor [--fix]` | 检查存储、四端接入与 type 合法性；`--fix` 按文件全量重建索引 |
+| `mem links <slug> [--scope S]` | 看一条记忆的出链（`[[slug]]`）与反链 |
+| `mem lint [--scope S] [--json]` | 体检：断链、孤儿、过时、死链索引行、缺索引、描述异常 |
 
 内容也可以走 stdin：`echo "正文" | mem add foo --type project --desc "一句话"`。
+
+### 条目之间互相引用
+
+正文里写 `[[slug]]` 就建立一条链接，指向同作用域或 `global` 的条目：
+
+```markdown
+改完插件要 false→true 重载，见 [[dsh-plugin-reload-needs-toggle]]。
+```
+
+- `mem add` 时目标不存在会在 stderr 提示 `链接目标不存在：[[x]]`，不阻塞写入（目标可能稍后才补）。
+- `mem links <slug>` 列出出链与反链；面板里点链接直接跳过去（当前作用域找不到会去全局找）。
+- `mem lint` 的「断链」一项就是查这个。
+
+### 体检与索引自愈
+
+`MEMORY.md` 是派生缓存，靠 `add` / `forget` 增量维护，漏一次就会漂移。两道保险：
+
+- `mem index` / `mem context` 输出前对比「条目文件数 vs 索引行数」，不一致在 stderr 提示重建；
+- `mem doctor --fix` 按目录里的 `.md` 全量重写索引（按修改时间升序，保持「越靠后越新」）。
+
+`mem lint` 报六类问题：断链、孤儿（没有任何反链且未钉住）、过时（`updated` 超过 180 天且未钉住）、死链索引行、缺索引行、描述异常（空、超过 80 字或与 slug 相同）。`--json` 给面板或脚本用。
+
+
 
 实现要点：
 

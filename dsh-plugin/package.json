@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-shared-memory",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "description": "DSH 原生插件：注入共享记忆索引、每轮自动提取，并提供只读浏览面板",
   "type": "module",

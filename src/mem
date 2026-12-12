@@ -189,6 +189,171 @@ def remove_index_line(directory: Path, slug: str) -> None:
     write_atomic(index, "\n".join(lines).rstrip() + "\n")
 
 
+def entry_links(path: Path) -> list[str]:
+    """取正文里的 [[slug]] 链接，按出现顺序去重。"""
+    body = strip_frontmatter(read_text(path))
+    seen: set[str] = set()
+    links: list[str] = []
+    for target in LINK_PATTERN.findall(body):
+        if target not in seen:
+            seen.add(target)
+            links.append(target)
+    return links
+
+
+def file_desc(path: Path) -> str:
+    """从 frontmatter 取 description；取不到用 slug 兜底。"""
+    head = FRONTMATTER.match(read_text(path))
+    if head:
+        match = re.search(r"^description:\s*(.*)$", head.group(0), re.MULTILINE)
+        if match:
+            return one_line(match.group(1).strip()) or path.stem
+    return path.stem
+
+
+def rebuild_index(directory: Path) -> int:
+    """按目录里的 .md 全量重建 MEMORY.md。
+
+    索引是派生缓存：手工增量维护一旦漏一次就永久漂移，所以体检发现问题时整份重写。
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    files = [p for p in directory.glob("*.md") if p.name not in (INDEX_NAME, "ARCHIVE.md")]
+    index = directory / INDEX_NAME
+    head = ["# Memory Index", ""]
+    if index.is_file():
+        kept = [line for line in read_text(index).splitlines() if parse_index_line(line) is None]
+        if kept:
+            head = kept
+    # 按修改时间升序：update_index 把新写的放末尾，截断时优先丢最早的
+    files.sort(key=lambda item: item.stat().st_mtime)
+    lines = [*head, *(f"- [{p.stem}]({p.stem}.md) — {file_desc(p)}" for p in files)]
+    write_atomic(index, "\n".join(lines).rstrip() + "\n")
+    return len(files)
+
+
+def index_drift(directory: Path) -> tuple[int, int]:
+    """返回（条目文件数，索引行数）；不等就说明索引漂移。"""
+    files = [p for p in directory.glob("*.md") if p.name not in (INDEX_NAME, "ARCHIVE.md")]
+    index = directory / INDEX_NAME
+    rows = 0
+    if index.is_file():
+        rows = sum(1 for line in read_text(index).splitlines() if parse_index_line(line))
+    return len(files), rows
+
+
+def warn_drift(directory: Path) -> None:
+    """注入前提醒索引漂移：不阻塞，但别让人以为索引就是全量。"""
+    files, rows = index_drift(directory)
+    if files != rows:
+        print(f"{directory.name}：索引 {rows} 行、文件 {files} 个，跑 mem doctor --fix 重建", file=sys.stderr)
+
+
+def entry_updated(path: Path) -> float:
+    """frontmatter 里的 updated 日期转时间戳；没有就用文件修改时间。"""
+    head = FRONTMATTER.match(read_text(path))
+    if head:
+        match = re.search(r"^\s*updated:\s*(\d{4}-\d{2}-\d{2})", head.group(0), re.MULTILINE)
+        if match:
+            try:
+                return datetime.strptime(match.group(1), "%Y-%m-%d").timestamp()
+            except ValueError:
+                pass
+    return path.stat().st_mtime
+
+
+STALE_DAYS = 180
+
+
+def lint_scope(directory: Path) -> dict:
+    """一个作用域的健康检查：断链、孤儿、过时、死链索引行、缺索引、描述异常。"""
+    issues: dict[str, list[str]] = {
+        "broken": [], "orphan": [], "stale": [], "deadIndex": [], "missingIndex": [], "desc": [],
+    }
+    paths = [p for p in sorted(directory.glob("*.md")) if p.name not in (INDEX_NAME, "ARCHIVE.md")]
+    backlinks: dict[str, int] = {}
+    for path in paths:
+        for target in entry_links(path):
+            backlinks[target] = backlinks.get(target, 0) + 1
+    index = directory / INDEX_NAME
+    indexed: set[str] = set()
+    if index.is_file():
+        for line in read_text(index).splitlines():
+            parsed = parse_index_line(line)
+            if parsed is None:
+                continue
+            indexed.add(parsed[0])
+            if not (directory / f"{parsed[0]}.md").is_file():
+                issues["deadIndex"].append(parsed[0])
+    now = time.time()
+    for path in paths:
+        slug = path.stem
+        flags = entry_flags(path)
+        desc = file_desc(path)
+        for target in entry_links(path):
+            if not (directory / f"{target}.md").is_file() and not (ROOT / "global" / f"{target}.md").is_file():
+                issues["broken"].append(f"{slug} → {target}")
+        if slug not in indexed:
+            issues["missingIndex"].append(slug)
+        if not flags["pinned"] and not flags["archived"] and backlinks.get(slug, 0) == 0:
+            issues["orphan"].append(slug)
+        if not flags["pinned"] and now - entry_updated(path) > STALE_DAYS * 86400:
+            issues["stale"].append(slug)
+        if not desc or desc == slug or len(desc) > 80:
+            issues["desc"].append(f"{slug}（{len(desc)} 字）")
+    return issues
+
+
+def cmd_lint(args: argparse.Namespace) -> None:
+    """体检：断链、孤儿、过时、索引漂移、描述异常。"""
+    targets = [resolve_scope(args.scope)] if args.scope else [ROOT / "global", *iter_projects()]
+    report = {}
+    for directory in targets:
+        issues = lint_scope(directory)
+        if any(issues.values()):
+            report[directory.name] = issues
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    if not report:
+        print("没有发现问题")
+        return
+    labels = {
+        "broken": "断链", "orphan": "孤儿（没有任何反链）", "stale": f"过时（>{STALE_DAYS} 天未更新）",
+        "deadIndex": "死链索引行", "missingIndex": "缺索引行", "desc": "描述异常",
+    }
+    for scope, issues in report.items():
+        print(f"=== {scope} ===")
+        for key, label in labels.items():
+            items = issues[key]
+            if not items:
+                continue
+            print(f"  {label}：{len(items)}")
+            for item in items[:5]:
+                print(f"    - {item}")
+            if len(items) > 5:
+                print(f"    … 还有 {len(items) - 5} 条")
+
+
+def cmd_links(args: argparse.Namespace) -> None:
+    """看一条记忆的出链与反链。"""
+    directory = resolve_scope(args.scope) if args.scope else target_dir(args.global_scope, Path.cwd())
+    slug = require_slug(args.slug)
+    path = directory / f"{slug}.md"
+    if not path.is_file():
+        raise SystemExit(f"没有这条记忆：{path}")
+    print(f"出链（{slug} →）：")
+    for target in entry_links(path):
+        found = (directory / f"{target}.md").is_file() or (ROOT / "global" / f"{target}.md").is_file()
+        print(f"  {target}{'' if found else '（缺失）'}")
+    print(f"反链（→ {slug}）：")
+    for other in [ROOT / "global", *iter_projects()]:
+        for candidate in sorted(other.glob("*.md")):
+            if candidate.name in (INDEX_NAME, "ARCHIVE.md"):
+                continue
+            if slug in entry_links(candidate):
+                print(f"  {candidate.stem}（{other.name}）")
+
+
 def cmd_path(args: argparse.Namespace) -> None:
     print(target_dir(args.global_scope, Path.cwd()))
 
@@ -216,6 +381,8 @@ def mem_cmd() -> str:
 def cmd_index(args: argparse.Namespace) -> None:
     if args.budget < 500:
         raise SystemExit("--budget 至少为 500，否则索引几乎全被截断")
+    warn_drift(ROOT / "global")
+    warn_drift(ROOT / "projects" / project_key(Path.cwd()))
     entries = []
     for directory, label in (
         (ROOT / "global", "全局"),
@@ -346,6 +513,9 @@ def cmd_add(args: argparse.Namespace) -> None:
             print(f"已取代 {old_slug}，旧正文：{backup}", file=sys.stderr)
         write_atomic(path, document)
         update_index(directory, args.slug, description)
+    for target in entry_links(path):
+        if not (directory / f"{target}.md").is_file() and not (ROOT / "global" / f"{target}.md").is_file():
+            print(f"链接目标不存在：[[{target}]]", file=sys.stderr)
     print(path)
 
 
@@ -543,6 +713,9 @@ def cmd_stats(args: argparse.Namespace) -> None:
 # 目录 -> 原始项目的映射落在 .project.json，界面靠它显示可读项目名而不是 slug-hash。
 META_NAME = ".project.json"
 INDEX_LINE = re.compile(r"^- \[([^\]]+)\]\(([^)]*)\) — (.*)$")
+
+# 条目之间用 [[slug]] 互指：页面化、反链、孤儿检测都靠它
+LINK_PATTERN = re.compile(r"\[\[([a-z0-9][a-z0-9._-]{0,59})\]\]")
 # 项目目录名末尾的 -<16位hex> 是路径哈希，界面不该显示给人看
 HASH_SUFFIX = re.compile(r"-[0-9a-f]{16}$")
 
@@ -808,6 +981,8 @@ def cmd_context(args: argparse.Namespace) -> None:
     """输出分层注入块：常驻 + 项目最近 + 按问题检索。"""
     project_dir = target_dir(False, Path.cwd())
     global_dir = ROOT / "global"
+    warn_drift(global_dir)
+    warn_drift(project_dir)
     project_all = [item for item in scope_entries(project_dir) if not item["archived"]]
     global_all = [item for item in scope_entries(global_dir) if not item["archived"]]
 
@@ -1113,6 +1288,14 @@ def cmd_prune(args: argparse.Namespace) -> None:
 
 
 def cmd_doctor(args: argparse.Namespace) -> None:
+    if getattr(args, "fix", False):
+        rebuilt = 0
+        for directory in [ROOT / "global", *iter_projects()]:
+            if not directory.is_dir():
+                continue
+            rebuild_index(directory)
+            rebuilt += 1
+        print(f"已重建 {rebuilt} 个作用域的索引")
     home = Path.home()
     claude_config = home / ".claude" / "settings.json"
     configs = {
@@ -1257,7 +1440,19 @@ def build_parser() -> argparse.ArgumentParser:
     move_cmd.set_defaults(func=cmd_move)
 
     doctor_cmd = sub.add_parser("doctor", help="检查四端接入状态")
+    doctor_cmd.add_argument("--fix", action="store_true", help="按文件全量重建各作用域的索引")
     doctor_cmd.set_defaults(func=cmd_doctor)
+
+    lint_cmd = sub.add_parser("lint", help="体检：断链、孤儿、过时、索引漂移")
+    lint_cmd.add_argument("--scope", help="只查一个作用域，默认全部")
+    lint_cmd.add_argument("--json", action="store_true", help="输出 JSON")
+    lint_cmd.set_defaults(func=cmd_lint)
+
+    links_cmd = sub.add_parser("links", help="看一条记忆的出链与反链")
+    links_cmd.add_argument("slug")
+    links_cmd.add_argument("--global", dest="global_scope", action="store_true")
+    links_cmd.add_argument("--scope", help="直接指定作用域")
+    links_cmd.set_defaults(func=cmd_links)
 
     stats_cmd = sub.add_parser("stats", help="列出各项目记忆的条目数与闲置天数")
     stats_cmd.set_defaults(func=cmd_stats)

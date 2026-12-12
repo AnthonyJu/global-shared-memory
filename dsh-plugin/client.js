@@ -89,6 +89,8 @@ window.__ModuleLoader__.load({
 .sm-actions{flex:none;display:flex;align-items:center;gap:8px;margin-left:auto}
 .sm-dbody{flex:1;overflow-y:auto;scrollbar-gutter:stable;padding:22px 26px 48px}
 .sm-text{margin:0;white-space:pre-wrap;word-break:break-word;font-size:14.5px;line-height:1.85;max-width:72ch}
+.sm-link{display:inline;padding:0 1px;border:none;background:none;color:var(--dsw-alias-state-business-primary, #4176e6);font:inherit;cursor:pointer;text-decoration:underline dotted}
+.sm-link:hover{text-decoration:underline}
 .sm-hint{padding:26px 18px;font-size:13.5px;color:var(--dsw-alias-label-tertiary)}
 .sm-ov-title{font-size:15px;font-weight:600}
 .sm-ov-sub{margin-top:5px;font-size:12.5px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
@@ -144,6 +146,21 @@ window.__ModuleLoader__.load({
     }
 
     /** 时间戳 → 本地 yyyy-MM-dd HH:mm，面板里比裸秒数可读。 */
+    /** 把正文里的 [[slug]] 拆成可点击片段：点了直接跳到那条记忆。 */
+    function splitLinks(text) {
+      const parts = []
+      const pattern = /\[\[([a-z0-9][a-z0-9._-]{0,59})\]\]/g
+      let last = 0
+      let match
+      while ((match = pattern.exec(text)) !== null) {
+        if (match.index > last) parts.push(text.slice(last, match.index))
+        parts.push({ link: match[1] })
+        last = match.index + match[0].length
+      }
+      if (last < text.length) parts.push(text.slice(last))
+      return parts
+    }
+
     function formatTime(seconds) {
       if (typeof seconds !== 'number' || seconds <= 0) return ''
       const date = new Date(seconds * 1000)
@@ -241,7 +258,36 @@ window.__ModuleLoader__.load({
       }, [call, editing, busy, scopeId, slug])
 
       /** 钉住 / 归档：改完刷新列表与正文，标记本身由 mem 写进 frontmatter。 */
-      const markEntry = useCallback(async (kind, on) => {
+      const openLink = useCallback(async (target) => {
+      if (busy) return
+      setBusy(true)
+      setError('')
+      try {
+        const body = await call('read', scopeId, target)
+        setSlug(target)
+        setDetail(body)
+        setEditing(null)
+        setConfirming(false)
+      } catch (error) {
+        // 链接目标可能在全局：切到全局再读一次，别让链接点了没反应
+        try {
+          const body = await call('read', 'global', target)
+          const list = await call('entries', 'global')
+          setScopeId('global')
+          setEntries(list.entries || [])
+          setSlug(target)
+          setDetail(body)
+          setEditing(null)
+          setConfirming(false)
+        } catch {
+          setError(String(error && error.message ? error.message : error))
+        }
+      } finally {
+        setBusy(false)
+      }
+    }, [busy, call, scopeId])
+
+    const markEntry = useCallback(async (kind, on) => {
         if (busy || slug === null) return
         setBusy(true); setError('')
         try {
@@ -514,7 +560,13 @@ window.__ModuleLoader__.load({
                 ],
           ),
         )
-        detailBody = h('div', { className: 'sm-dbody' }, h('pre', { className: 'sm-text' }, detail.body || ''))
+        detailBody = h('div', { className: 'sm-dbody' },
+          h('div', { className: 'sm-text' }, splitLinks(detail.body || '').map((part, index) => (
+            typeof part === 'string'
+              ? part
+              : h('button', { key: `link-${index}`, className: 'sm-link', onClick: () => openLink(part.link) }, part.link)
+          ))),
+        )
       }
 
       return h('div', { className: 'sm-page' },
