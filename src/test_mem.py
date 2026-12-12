@@ -423,6 +423,25 @@ empty_dir.mkdir(parents=True, exist_ok=True)
 _mem("doctor", "--fix", cwd=ui_proj)
 check("doctor --fix 不碰空目录", not (empty_dir / "MEMORY.md").exists(), str(list(empty_dir.iterdir())))
 
+# 建议链接 / 断链降级 / 严格退出码
+_mem("add", "dsh-plugin-reload", "--type", "project", "--desc", "DSH 插件改完要 false true 重载", "--text", "x", cwd=ui_proj)
+_mem("add", "dsh-plugin-cache", "--type", "project", "--desc", "DSH 插件客户端 bundle 按版本缓存",
+     "--text", "见 [[dsh-plugin-reload]] 与 [[gone-entry]]", cwd=ui_proj)
+suggest = _mem_json("suggest-links", "--json", cwd=ui_proj)
+check("suggest-links 给出候选", any(row["from"] == "dsh-plugin-cache" and row["to"] == "dsh-plugin-reload"
+                                    for row in (suggest or [])), str(suggest)[:100])
+
+fixed = _mem("lint", "--fix-links", "--scope", project_scope["id"], cwd=ui_proj)
+cache_file = scope_dir / "dsh-plugin-cache.md"
+check("--fix-links 降级断链为纯文本",
+      fixed.returncode == 0 and "[[gone-entry]]" not in cache_file.read_text("utf-8")
+      and "gone-entry" in cache_file.read_text("utf-8"), fixed.stdout[:80])
+check("--fix-links 留了备份",
+      any("dsh-plugin-cache" in path.name for path in (ui_root / "mem" / "trash").glob("*")))
+
+strict = _mem("lint", "--strict", cwd=ui_proj)
+check("--strict 有问题时返回 1", strict.returncode == 1, str(strict.returncode))
+
 print()
 if failures:
     raise SystemExit(f"{len(failures)} 项失败：{failures}")

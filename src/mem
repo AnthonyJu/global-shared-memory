@@ -309,9 +309,86 @@ def lint_scope(directory: Path) -> dict:
     return issues
 
 
+def suggest_links(directory: Path, limit: int, min_score: int) -> list[dict]:
+    """给孤儿条目找最可能相关的条目：按 slug + 描述的词重合度打分。"""
+    entries = [item for item in scope_entries(directory) if not item["archived"]]
+    terms = {item["slug"]: set(search_terms(f"{item['slug']} {item['desc']}")) for item in entries}
+    incoming: dict[str, set[str]] = {}
+    for item in entries:
+        for target in entry_links(directory / f"{item['slug']}.md"):
+            incoming.setdefault(target, set()).add(item["slug"])
+    rows = []
+    for item in entries:
+        slug = item["slug"]
+        if incoming.get(slug):
+            continue
+        scored = []
+        for other in entries:
+            if other["slug"] == slug:
+                continue
+            shared = terms[slug] & terms[other["slug"]]
+            if len(shared) >= min_score:
+                scored.append((len(shared), other["slug"], sorted(shared)))
+        scored.sort(reverse=True)
+        for score, target, shared in scored[:limit]:
+            rows.append({"from": slug, "to": target, "score": score, "terms": shared[:5]})
+    return rows
+
+
+def fix_broken_links(directory: Path) -> list[str]:
+    """把指向不存在条目的 [[x]] 降级成纯文本 x，改前把原文备份到 trash。"""
+    fixed = []
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    (ROOT / "trash").mkdir(parents=True, exist_ok=True)
+    for path in sorted(directory.glob("*.md")):
+        if path.name in (INDEX_NAME, "ARCHIVE.md"):
+            continue
+        text = read_text(path)
+        head = FRONTMATTER.match(text)
+        prefix = head.group(0) if head else ""
+        body = text[len(prefix):]
+        broken = [target for target in entry_links(path)
+                  if not (directory / f"{target}.md").is_file()
+                  and not (ROOT / "global" / f"{target}.md").is_file()]
+        if not broken:
+            continue
+        for target in broken:
+            body = body.replace(f"[[{target}]]", target)
+        backup = unique_path(ROOT / "trash", f"{stamp}-{path.stem}.md")
+        write_atomic(backup, text)
+        write_atomic(path, prefix + body)
+        fixed.append(path.stem)
+    return fixed
+
+
+def cmd_suggest_links(args: argparse.Namespace) -> None:
+    """列出建议的链接：孤儿 → 词重合度最高的几条。"""
+    targets = [resolve_scope(args.scope)] if args.scope else [target_dir(False, Path.cwd())]
+    rows = []
+    for directory in targets:
+        rows.extend(suggest_links(directory, args.limit, args.min_score))
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    if not rows:
+        print("没有可建议的链接")
+        return
+    for row in rows:
+        print(f"{row['from']} → {row['to']}（共享词：{'、'.join(row['terms'])}）")
+
+
 def cmd_lint(args: argparse.Namespace) -> None:
     """体检：断链、孤儿、过时、索引漂移、描述异常。"""
     targets = [resolve_scope(args.scope)] if args.scope else [ROOT / "global", *iter_projects()]
+    if args.fix:
+        for directory in targets:
+            rebuild_index(directory)
+        print("已按文件重建索引")
+    if args.fix_links:
+        fixed = []
+        for directory in targets:
+            fixed.extend(fix_broken_links(directory))
+        print(f"已把 {len(fixed)} 条断链降级为纯文本" + (f"：{', '.join(fixed[:5])}" if fixed else ""))
     report = {}
     for directory in targets:
         issues = lint_scope(directory)
@@ -319,10 +396,14 @@ def cmd_lint(args: argparse.Namespace) -> None:
             report[directory.name] = issues
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
+        if args.strict and report:
+            raise SystemExit(1)
         return
     if not report:
         print("没有发现问题")
         return
+    if args.strict:
+        raise SystemExit(1)
     labels = {
         "broken": "断链", "orphan": "孤儿（没有任何反链）", "stale": f"过时（>{STALE_DAYS} 天未更新）",
         "deadIndex": "死链索引行", "missingIndex": "缺索引行", "desc": "描述异常",
@@ -1452,7 +1533,17 @@ def build_parser() -> argparse.ArgumentParser:
     lint_cmd = sub.add_parser("lint", help="体检：断链、孤儿、过时、索引漂移")
     lint_cmd.add_argument("--scope", help="只查一个作用域，默认全部")
     lint_cmd.add_argument("--json", action="store_true", help="输出 JSON")
+    lint_cmd.add_argument("--fix", action="store_true", help="按文件重建索引（死链索引行、缺索引一起修）")
+    lint_cmd.add_argument("--fix-links", action="store_true", help="把指向已删条目的 [[x]] 降级为纯文本")
+    lint_cmd.add_argument("--strict", action="store_true", help="有问题时返回退出码 1")
     lint_cmd.set_defaults(func=cmd_lint)
+
+    suggest_cmd = sub.add_parser("suggest-links", help="给孤儿条目建议可加的链接")
+    suggest_cmd.add_argument("--scope", help="只处理一个作用域，默认当前项目")
+    suggest_cmd.add_argument("--limit", type=int, default=2, help="每条最多建议几个，默认 2")
+    suggest_cmd.add_argument("--min-score", type=int, default=2, help="最少共享几个词，默认 2")
+    suggest_cmd.add_argument("--json", action="store_true", help="输出 JSON")
+    suggest_cmd.set_defaults(func=cmd_suggest_links)
 
     links_cmd = sub.add_parser("links", help="看一条记忆的出链与反链")
     links_cmd.add_argument("slug")

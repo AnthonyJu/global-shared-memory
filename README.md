@@ -130,7 +130,8 @@ metadata:
 | `mem archive <slug> [--scope S] [--off]` | 归档：不再注入，正文保留 |
 | `mem doctor [--fix]` | 检查存储、四端接入与 type 合法性；`--fix` 按文件全量重建索引 |
 | `mem links <slug> [--scope S]` | 看一条记忆的出链（`[[slug]]`）与反链 |
-| `mem lint [--scope S] [--json]` | 体检：断链、孤儿、过时、死链索引行、缺索引、描述异常 |
+| `mem lint [--scope S] [--json] [--fix] [--fix-links] [--strict]` | 体检：断链、孤儿、过时、死链索引行、缺索引、描述异常；`--fix` 重建索引，`--fix-links` 把断链降级为纯文本，`--strict` 有问题返回 1 |
+| `mem suggest-links [--scope S] [--limit 2] [--min-score 2] [--json]` | 给孤儿条目按词重合度建议可加的链接 |
 
 内容也可以走 stdin：`echo "正文" | mem add foo --type project --desc "一句话"`。
 
@@ -154,6 +155,12 @@ metadata:
 - `mem doctor --fix` 按目录里的 `.md` 全量重写索引（按修改时间升序，保持「越靠后越新」）。
 
 `mem lint` 报六类问题：断链、孤儿（没有任何反链且未钉住）、过时（`updated` 超过 180 天且未钉住）、死链索引行、缺索引行、描述异常（空、超过 80 字或与 slug 相同）。`--json` 给面板或脚本用。
+
+三个配套动作：
+
+- `mem suggest-links`：孤儿条目按「slug + 描述」的词重合度找候选，输出 `A → B（共享词：…）`，确认后自己写进正文；
+- `mem lint --fix-links`：把指向已删条目的 `[[x]]` 降级成纯文本 `x`，改前把原文备份进 `trash/`；
+- `mem lint --fix`：按文件重建索引（死链索引行、缺索引行一起修）；`--strict` 让有问题时返回退出码 1，方便挂定时任务。
 
 
 
