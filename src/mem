@@ -219,9 +219,12 @@ def rebuild_index(directory: Path) -> int:
 
     索引是派生缓存：手工增量维护一旦漏一次就永久漂移，所以体检发现问题时整份重写。
     """
-    directory.mkdir(parents=True, exist_ok=True)
     files = [p for p in directory.glob("*.md") if p.name not in (INDEX_NAME, "ARCHIVE.md")]
     index = directory / INDEX_NAME
+    # 空目录不要建索引：只有 MEMORY.md 的目录会一直被算成一个项目，等于把空壳项目钉死
+    if not files and not index.is_file():
+        return 0
+    directory.mkdir(parents=True, exist_ok=True)
     head = ["# Memory Index", ""]
     if index.is_file():
         kept = [line for line in read_text(index).splitlines() if parse_index_line(line) is None]
@@ -1296,8 +1299,8 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         for directory in [ROOT / "global", *iter_projects()]:
             if not directory.is_dir():
                 continue
-            rebuild_index(directory)
-            rebuilt += 1
+            if rebuild_index(directory) > 0:
+                rebuilt += 1
         print(f"已重建 {rebuilt} 个作用域的索引")
     home = Path.home()
     claude_config = home / ".claude" / "settings.json"

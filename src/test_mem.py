@@ -417,6 +417,12 @@ rows = [line for line in (scope_dir / "MEMORY.md").read_text("utf-8").splitlines
 files = [p for p in scope_dir.glob("*.md") if p.name not in ("MEMORY.md", "ARCHIVE.md")]
 check("doctor --fix 重建索引", len(rows) == len(files), f"{len(rows)} 行 vs {len(files)} 个文件")
 
+# 空目录不能被 --fix 建成「只有 MEMORY.md 的空壳项目」
+empty_dir = ui_root / "mem" / "projects" / "empty-scope-abc123"
+empty_dir.mkdir(parents=True, exist_ok=True)
+_mem("doctor", "--fix", cwd=ui_proj)
+check("doctor --fix 不碰空目录", not (empty_dir / "MEMORY.md").exists(), str(list(empty_dir.iterdir())))
+
 print()
 if failures:
     raise SystemExit(f"{len(failures)} 项失败：{failures}")
