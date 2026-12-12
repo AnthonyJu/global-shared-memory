@@ -309,10 +309,33 @@ def lint_scope(directory: Path) -> dict:
     return issues
 
 
+MATCH_STOP = {
+    "the", "and", "for", "with", "from", "that", "this", "not", "but", "you", "are", "was", "were",
+    "has", "have", "into", "when", "then", "than", "only", "also", "just", "more", "most", "some",
+    "such", "will", "can", "may", "use", "used", "using", "about", "after", "before", "over", "under",
+    "between", "when", "where", "which", "while", "they", "them", "their", "there", "here", "what",
+}
+
+
+def match_terms(slug: str, desc: str) -> set[str]:
+    """挑能区分主题的词：slug 的词 + 描述里的英文词。
+
+    中文描述不做二元切分——「里」「靠」「旧」这种字到处都是，会把无关条目配成一对。
+    """
+    words = {part for part in re.split(r"[-_.]+", slug.lower()) if len(part) >= 3}
+    words |= {word for word in re.findall(r"[a-z][a-z0-9]{3,}", desc.lower())}
+    return words - MATCH_STOP
+
+
 def suggest_links(directory: Path, limit: int, min_score: int) -> list[dict]:
     """给孤儿条目找最可能相关的条目：按 slug + 描述的词重合度打分。"""
     entries = [item for item in scope_entries(directory) if not item["archived"]]
-    terms = {item["slug"]: set(search_terms(f"{item['slug']} {item['desc']}")) for item in entries}
+    terms = {item["slug"]: match_terms(item["slug"], item["desc"]) for item in entries}
+    # 按出现频率给词降权：git / 实测 这类到处都有的词不该把两条无关记忆配成一对
+    df: dict[str, int] = {}
+    for words in terms.values():
+        for word in words:
+            df[word] = df.get(word, 0) + 1
     incoming: dict[str, set[str]] = {}
     for item in entries:
         for target in entry_links(directory / f"{item['slug']}.md"):
@@ -327,8 +350,12 @@ def suggest_links(directory: Path, limit: int, min_score: int) -> list[dict]:
             if other["slug"] == slug:
                 continue
             shared = terms[slug] & terms[other["slug"]]
-            if len(shared) >= min_score:
-                scored.append((len(shared), other["slug"], sorted(shared)))
+            # 至少有一个「少见词」（出现在 3 条以内）才算相关，否则全是通用词的假配对
+            rare = [word for word in shared if df.get(word, 0) <= 3]
+            if len(rare) < min_score:
+                continue
+            score = round(sum(1 / df[word] for word in shared), 2)
+            scored.append((score, other["slug"], sorted(rare)))
         scored.sort(reverse=True)
         for score, target, shared in scored[:limit]:
             rows.append({"from": slug, "to": target, "score": score, "terms": shared[:5]})
