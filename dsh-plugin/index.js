@@ -430,6 +430,13 @@ const MEMORY_MANIFEST = {
       result: identityCodec(`${MEMORY_PKG}#PurgeResult`),
     },
     {
+      id: `${MEMORY_PKG}#sharedMemory/lint`,
+      service: 'sharedMemory', namespace: 'sharedMemory', method: 'lint',
+      invocation: { kind: 'direct' },
+      parameters: [{ name: 'scope', wire: 'scope', source: 'json', codec: identityCodec(`${MEMORY_PKG}#ScopeId`) }],
+      result: identityCodec(`${MEMORY_PKG}#LintResult`),
+    },
+    {
       id: `${MEMORY_PKG}#sharedMemory/mark`,
       service: 'sharedMemory', namespace: 'sharedMemory', method: 'mark',
       invocation: { kind: 'direct' },
@@ -551,6 +558,11 @@ async function registerMemoryGateway(ctx) {
       ])
       return { ok: true, path }
     }
+    /** 体检：面板用来标出断链与孤儿条目。 */
+    async lint(scope) {
+      return runMemJson(['lint', '--scope', String(scope), '--json'])
+    }
+
     /** 打/去标记：kind 为 archived 走 mem archive，否则走 mem pin。 */
     async mark(scope, slug, kind, on) {
       const command = kind === 'archived' ? 'archive' : 'pin'

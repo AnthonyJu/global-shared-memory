@@ -254,6 +254,13 @@ def warn_drift(directory: Path) -> None:
         print(f"{directory.name}：索引 {rows} 行、文件 {files} 个，跑 mem doctor --fix 重建", file=sys.stderr)
 
 
+def link_exists(target: str) -> bool:
+    """链接目标是否存在于任意作用域：项目条目引用全局条目是合法的。"""
+    if (ROOT / "global" / f"{target}.md").is_file():
+        return True
+    return any((directory / f"{target}.md").is_file() for directory in iter_projects())
+
+
 def entry_updated(path: Path) -> float:
     """frontmatter 里的 updated 日期转时间戳；没有就用文件修改时间。"""
     head = FRONTMATTER.match(read_text(path))
@@ -296,7 +303,7 @@ def lint_scope(directory: Path) -> dict:
         flags = entry_flags(path)
         desc = file_desc(path)
         for target in entry_links(path):
-            if not (directory / f"{target}.md").is_file() and not (ROOT / "global" / f"{target}.md").is_file():
+            if not link_exists(target):
                 issues["broken"].append(f"{slug} → {target}")
         if slug not in indexed:
             issues["missingIndex"].append(slug)
@@ -374,9 +381,7 @@ def fix_broken_links(directory: Path) -> list[str]:
         head = FRONTMATTER.match(text)
         prefix = head.group(0) if head else ""
         body = text[len(prefix):]
-        broken = [target for target in entry_links(path)
-                  if not (directory / f"{target}.md").is_file()
-                  and not (ROOT / "global" / f"{target}.md").is_file()]
+        broken = [target for target in entry_links(path) if not link_exists(target)]
         if not broken:
             continue
         for target in broken:
@@ -457,8 +462,7 @@ def cmd_links(args: argparse.Namespace) -> None:
         raise SystemExit(f"没有这条记忆：{path}")
     print(f"出链（{slug} →）：")
     for target in entry_links(path):
-        found = (directory / f"{target}.md").is_file() or (ROOT / "global" / f"{target}.md").is_file()
-        print(f"  {target}{'' if found else '（缺失）'}")
+        print(f"  {target}{'' if link_exists(target) else '（缺失）'}")
     print(f"反链（→ {slug}）：")
     for other in [ROOT / "global", *iter_projects()]:
         for candidate in sorted(other.glob("*.md")):
@@ -628,7 +632,7 @@ def cmd_add(args: argparse.Namespace) -> None:
         write_atomic(path, document)
         update_index(directory, args.slug, description)
     for target in entry_links(path):
-        if not (directory / f"{target}.md").is_file() and not (ROOT / "global" / f"{target}.md").is_file():
+        if not link_exists(target):
             print(f"链接目标不存在：[[{target}]]", file=sys.stderr)
     print(path)
 

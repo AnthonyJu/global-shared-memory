@@ -23,6 +23,7 @@ window.__ModuleLoader__.load({
         saved: '已保存', deleted: '已删除，正文在 trash 里',
         desc: '描述', type: '类型', body: '正文', unlabeled: '（未命名项目）',
         scopes: '作用域', entries: '条目', purge: '删除项目', purgeConfirm: '将删除',
+        brokenTag: '断链', orphanTag: '孤儿', onlyIssues: '只看问题',
       },
       en: {
         button: 'Shared memory', title: 'Shared memory', search: 'Search…', refresh: 'Refresh',
@@ -36,6 +37,7 @@ window.__ModuleLoader__.load({
         saved: 'Saved', deleted: 'Deleted; body is in trash',
         desc: 'Description', type: 'Type', body: 'Body', unlabeled: '(unnamed project)',
         scopes: 'Scopes', entries: 'Entries', purge: 'Delete project', purgeConfirm: 'Will delete',
+        brokenTag: 'broken', orphanTag: 'orphan', onlyIssues: 'Issues only',
       },
     }
     const t = DICT.zh
@@ -76,6 +78,7 @@ window.__ModuleLoader__.load({
 .sm-item[data-active="true"] .sm-item-slug{color:var(--dsw-alias-state-business-primary, #4176e6)}
 .sm-item[data-archived="true"]{opacity:.55}
 .sm-item-flag{flex:none;padding:0 6px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);font-size:10px;line-height:1.6;color:var(--dsw-alias-label-tertiary)}
+.sm-item-issue{flex:none;padding:0 6px;border-radius:999px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 40%,transparent);font-size:10px;line-height:1.6;color:var(--dsw-alias-state-error-primary)}
 .sm-btn[data-active="true"]{border-color:var(--dsw-alias-state-business-primary);color:var(--dsw-alias-state-business-primary)}
 .sm-item-type{flex:none;padding:1px 8px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-business-primary, #4176e6) 32%,transparent);border-radius:999px;background:transparent;color:var(--dsw-alias-state-business-primary, #4176e6);font-size:10.5px;line-height:1.7;letter-spacing:0;text-transform:none}
 .sm-item-desc{margin-top:4px;font-size:12.5px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -174,6 +177,8 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('')
       const [scopeId, setScopeId] = useState(null)
       const [entries, setEntries] = useState([])
+      const [issues, setIssues] = useState(null)
+      const [onlyIssues, setOnlyIssues] = useState(false)
       const [entriesLoading, setEntriesLoading] = useState(false)
       const [slug, setSlug] = useState(null)
       const [detail, setDetail] = useState(null)
@@ -215,6 +220,9 @@ window.__ModuleLoader__.load({
           const list = data.entries || []
           if (!alive.current) return
           setEntries(list)
+          call('lint', id)
+            .then((report) => { if (alive.current) setIssues((report || {})[id] || {}) })
+            .catch(() => { if (alive.current) setIssues({}) })
           // 索引末尾是最新一条：直接选中它，右下角一进来就有内容，不留一块空白
           if (list.length > 0) {
             const newest = list[list.length - 1].slug
@@ -346,8 +354,14 @@ window.__ModuleLoader__.load({
         }
       }, [call, purge, loadScopes])
 
+      const issueScope = issues || {}
+      const brokenSlugs = new Set((issueScope.broken || []).map((line) => String(line).split('→')[0].trim()))
+      const orphanSlugs = new Set(issueScope.orphan || [])
+      const hasIssue = (slug) => brokenSlugs.has(slug) || orphanSlugs.has(slug)
+
       const filtered = entries.filter((item) => {
         if (item.archived && !showArchived) return false
+        if (onlyIssues && !hasIssue(item.slug)) return false
         if (query.trim() === '') return true
         const needle = query.toLowerCase()
         return item.slug.toLowerCase().includes(needle) || (item.desc || '').toLowerCase().includes(needle)
@@ -437,6 +451,10 @@ window.__ModuleLoader__.load({
             className: 'sm-btn', title: t.showArchived, 'data-active': String(showArchived),
             onClick: () => setShowArchived((current) => !current),
           }, t.showArchived),
+          h('button', {
+            className: 'sm-btn', title: t.onlyIssues, 'data-active': String(onlyIssues),
+            onClick: () => setOnlyIssues((current) => !current),
+          }, t.onlyIssues),
           h('button', { className: 'sm-btn', onClick: loadScopes, title: t.refresh }, t.refresh),
         ),
         h('div', { className: 'sm-list-scroll' },
@@ -454,6 +472,9 @@ window.__ModuleLoader__.load({
                   },
                     h('div', { className: 'sm-item-top' },
                       h('span', { className: 'sm-item-slug' }, item.slug),
+                      brokenSlugs.has(item.slug) ? h('span', { className: 'sm-item-issue' }, t.brokenTag) : null,
+                      !brokenSlugs.has(item.slug) && orphanSlugs.has(item.slug)
+                        ? h('span', { className: 'sm-item-issue' }, t.orphanTag) : null,
                       item.pinned ? h('span', { className: 'sm-item-flag' }, t.pinnedTag) : null,
                       item.archived ? h('span', { className: 'sm-item-flag' }, t.archivedTag) : null,
                       item.type === 'project' ? null : h('span', { className: 'sm-item-type' }, item.type),
@@ -657,6 +678,13 @@ window.__ModuleLoader__.load({
             { name: 'body', wire: 'body', source: 'json', codec: codec('dsh-plugin-shared-memory#Body') },
           ],
           result: codec('dsh-plugin-shared-memory#WriteResult'),
+        },
+        {
+          id: 'dsh-plugin-shared-memory#sharedMemory/lint',
+          service: 'sharedMemory', namespace: 'sharedMemory', method: 'lint',
+          invocation: { kind: 'direct' },
+          parameters: [{ name: 'scope', wire: 'scope', source: 'json', codec: codec('dsh-plugin-shared-memory#ScopeId') }],
+          result: codec('dsh-plugin-shared-memory#LintResult'),
         },
         {
           id: 'dsh-plugin-shared-memory#sharedMemory/mark',
