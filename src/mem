@@ -192,6 +192,9 @@ def remove_index_line(directory: Path, slug: str) -> None:
 def entry_links(path: Path) -> list[str]:
     """取正文里的 [[slug]] 链接，按出现顺序去重。"""
     body = strip_frontmatter(read_text(path))
+    # 文档里写 "[[slug]]" 是在讲语法本身，不是链接；代码块与行内代码里的方括号不算
+    body = re.sub(r"```[\s\S]*?```", "", body)
+    body = re.sub(r"`[^`\n]*`", "", body)
     seen: set[str] = set()
     links: list[str] = []
     for target in LINK_PATTERN.findall(body):
